@@ -597,29 +597,14 @@ class McpServer(private val controller: ServerController) {
         val command = args.optString("command").trim()
         if (command.isEmpty()) throw RpcError(-32602, "command is required")
         val timeout = args.optInt("timeout_seconds", 60).coerceIn(1, 300)
-        val process = controller.proot.start(listOf("/bin/sh", "-c", command))
-        runCatching { process.outputStream.close() }
-        val output = StringBuilder()
-        val reader = Thread {
-            runCatching {
-                process.inputStream.bufferedReader().useLines { lines ->
-                    for (line in lines) {
-                        if (output.length < 65536) output.appendLine(line)
-                    }
-                }
-            }
-        }.apply {
-            isDaemon = true
-            start()
-        }
-        val finished = process.waitFor(timeout.toLong(), TimeUnit.SECONDS)
-        if (!finished) runCatching { process.destroyForcibly() }
-        reader.join(2000)
-        val text = output.toString().take(65536)
+        // Runs in the chroot with its own timeout; output is captured on the host side.
+        val (code, text) = controller.chroot.execCapture(
+            "timeout $timeout /bin/sh -c ${Root.q(command)}",
+        )
         return JSONObject()
-            .put("exitCode", if (finished) process.exitValue() else -1)
-            .put("timedOut", !finished)
-            .put("output", text)
+            .put("exitCode", code)
+            .put("timedOut", code == 124)
+            .put("output", text.take(65536))
             .toString(2)
     }
 

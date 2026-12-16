@@ -94,6 +94,7 @@ fun SettingsScreen(state: ServerState, controller: ServerController) {
     val caddyInstalled = runtimes.any { it.kind == RuntimeKind.CADDY }
     var portText by remember(state.sshPort) { mutableStateOf(state.sshPort.toString()) }
     var mcpPortText by remember(state.mcpPort) { mutableStateOf(state.mcpPort.toString()) }
+    var rootfsText by remember(state.rootfsPath) { mutableStateOf(state.rootfsPath) }
     var manifestMessage by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
@@ -259,6 +260,88 @@ fun SettingsScreen(state: ServerState, controller: ServerController) {
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
         ScreenTitle("Settings", "Keep the server alive and manage its storage.")
+
+        SectionHeader("Root & boot")
+        Panel {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Root access", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                    Text(
+                        when {
+                            state.rootGranted -> "Granted. Commands run through libsu as real root."
+                            else -> "Not granted. This build only works on a rooted phone (Magisk/KernelSU/APatch)."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (state.rootGranted) TextSecondary else Danger,
+                    )
+                }
+                if (!state.rootGranted) {
+                    TextButton(onClick = { controller.requestRootAccess() }) {
+                        Text("Request", color = Accent)
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text("Root filesystem", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+            Text(
+                state.rootfsPath,
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = if (state.rootfsReady) Accent else TextSecondary,
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = rootfsText,
+                    onValueChange = { rootfsText = it.trim() },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    label = { Text("Path", color = TextSecondary) },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Accent,
+                        unfocusedBorderColor = Line,
+                        focusedContainerColor = SurfaceRaised,
+                        unfocusedContainerColor = SurfaceRaised,
+                        cursorColor = Accent,
+                    ),
+                )
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    onClick = { controller.setRootfsPath(rootfsText) },
+                    enabled = rootfsText.startsWith("/") && rootfsText.trimEnd('/') != state.rootfsPath,
+                ) {
+                    Text("Use", color = Accent)
+                }
+            }
+            Text(
+                "An existing Debian (for example /data/local/debian from Termux) is adopted in place — " +
+                    "nothing is downloaded or moved.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+            )
+            Spacer(Modifier.height(12.dp))
+            ToggleRow(
+                title = "Auto-start when the phone boots",
+                detail = when {
+                    !state.rootGranted -> "Needs root: the hook is written to /data/adb/service.d."
+                    state.rebootAutostart -> "Active. The chroot starts itself after the next reboot."
+                    else -> "Off. Nothing starts until you open the app and press Start server."
+                },
+                checked = state.rebootAutostart,
+                description = "Start the Linux services when the phone boots",
+                onCheckedChange = { controller.setRebootAutostart(it) },
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                when {
+                    !state.rootfsReady -> "Rootfs not ready."
+                    state.chrootPid != null -> "Chroot running · pid ${state.chrootPid} · mounts live in a private namespace."
+                    else -> "Chroot stopped."
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+            )
+        }
 
         SectionHeader("Device")
         Panel {
@@ -705,7 +788,7 @@ fun SettingsScreen(state: ServerState, controller: ServerController) {
             Text(
                 when {
                     state.installing -> "Working…"
-                    state.phase is Rootfs.Phase.Ready -> "Installed in app storage. Removing it deletes every file inside Debian."
+                    state.phase is Rootfs.Phase.Ready -> "Installed at ${state.rootfsPath}. Removing it deletes every file inside Debian."
                     else -> "Not installed."
                 },
                 style = MaterialTheme.typography.bodyMedium,
@@ -808,8 +891,8 @@ fun SettingsScreen(state: ServerState, controller: ServerController) {
                                     Intent.ACTION_VIEW,
                                     Uri.parse(
                                         latest?.let {
-                                            "https://github.com/bayurifkialghifari/android-vps/releases/tag/${it.tag}"
-                                        } ?: "https://github.com/bayurifkialghifari/android-vps/releases",
+                                            "https://github.com/rafiikysn/android-vps-rooted/releases/tag/${it.tag}"
+                                        } ?: "https://github.com/rafiikysn/android-vps-rooted/releases",
                                     ),
                                 ),
                             )
@@ -826,7 +909,7 @@ fun SettingsScreen(state: ServerState, controller: ServerController) {
             Text("AndroidVPS ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
             Spacer(Modifier.height(4.dp))
             Text(
-                "Debian runs under proot. proot and its loader are bundled from Homedroid (GPL-2.0-or-later). cloudflared is bundled from Cloudflare (Apache-2.0). The app itself is GPL-3.0.",
+                "Debian runs in a native chroot inside a private mount namespace, started through libsu (Magisk/KernelSU/APatch). No proot, no fake root. cloudflared is bundled from Cloudflare (Apache-2.0). The app itself is GPL-3.0.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary,
             )

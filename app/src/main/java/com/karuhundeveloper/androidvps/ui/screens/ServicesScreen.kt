@@ -1,5 +1,8 @@
 package com.karuhundeveloper.androidvps.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,12 +29,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,7 +52,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -128,11 +137,18 @@ private fun SegmentedRow(labels: List<String>, selected: Int, onSelect: (Int) ->
 @Composable
 private fun ServicesList(state: ServerState, controller: ServerController) {
     var expanded by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
 
     if (state.services.isEmpty()) {
         Column(Modifier.padding(horizontal = 20.dp)) {
             Panel {
-                EmptyHint("No services installed. Install the stack from Home.")
+                EmptyHint(
+                    when {
+                        !state.rootGranted -> "Root access is required. Open Settings and grant it in Magisk/KernelSU/APatch."
+                        !state.rootfsReady -> "No Debian tree found at ${state.rootfsPath}. Set it up from Home."
+                        else -> "No services available yet. Install the stack from Home."
+                    },
+                )
             }
         }
         return
@@ -163,7 +179,52 @@ private fun ServicesList(state: ServerState, controller: ServerController) {
                     )
                 }
 
-                Spacer(Modifier.height(12.dp))
+                service.endpoint?.let { endpoint ->
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            endpoint,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = Accent,
+                            maxLines = 1,
+                        )
+                        TextButton(onClick = { copy(context, endpoint, "Endpoint") }) {
+                            Text("Copy", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Auto-start", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                        Text(
+                            if (service.autoStart) {
+                                "Starts when the tree comes up (boot or Start server)."
+                            } else {
+                                "Manual only."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                        )
+                    }
+                    Switch(
+                        checked = service.autoStart,
+                        onCheckedChange = { controller.setAutoStart(service.id, it) },
+                        modifier = Modifier.semantics {
+                            contentDescription = "Auto-start ${service.label}"
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AccentInk,
+                            checkedTrackColor = Accent,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = SurfaceRaised,
+                        ),
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         statusText(service.status),
@@ -231,6 +292,7 @@ private fun RuntimesList(controller: ServerController) {
     val busy by controller.runtimes.busy.collectAsStateWithLifecycle()
     val log by controller.runtimes.log.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
+    var dialogKind by remember { mutableStateOf<String?>(null) }
 
     // Jump to the operation log as soon as an install starts, then keep it in view.
     LaunchedEffect(busy, log.size) {
@@ -242,7 +304,7 @@ private fun RuntimesList(controller: ServerController) {
 
     if (!controller.rootfs.installed) {
         Column(Modifier.padding(horizontal = 20.dp)) {
-            Panel { EmptyHint("Install Debian from Home before adding runtimes.") }
+            Panel { EmptyHint("Adopt or install Debian from Home before adding runtimes.") }
         }
         return
     }
@@ -258,6 +320,7 @@ private fun RuntimesList(controller: ServerController) {
                 entries = runtimes.filter { it.kind == kind },
                 busyId = busy,
                 controller = controller,
+                onInstallStarted = { dialogKind = kind.label },
             )
         }
         if (log.isNotEmpty()) {
@@ -282,6 +345,42 @@ private fun RuntimesList(controller: ServerController) {
             }
         }
     }
+
+    // Streaming install dialog: progress bar plus the full chroot output.
+    if (dialogKind != null) {
+        AlertDialog(
+            onDismissRequest = { if (busy == null) dialogKind = null },
+            title = { Text(if (busy != null) "Installing $dialogKind" else "$dialogKind install finished") },
+            text = {
+                Column {
+                    if (busy != null) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = Accent,
+                            trackColor = TextSecondary.copy(alpha = 0.15f),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Running inside Debian at ${controller.paths.rootfsPath}. " +
+                                "This can take several minutes; the log below streams from the chroot.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    LogText(log.takeLast(200), maxLines = 18)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { dialogKind = null }, enabled = busy == null) {
+                    Text(if (busy == null) "Close" else "Working…", color = Accent)
+                }
+            },
+            containerColor = SurfaceRaised,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -291,6 +390,7 @@ private fun RuntimeCard(
     entries: List<RuntimeUi>,
     busyId: String?,
     controller: ServerController,
+    onInstallStarted: () -> Unit,
 ) {
     val busy = busyId != null
     val default = controller.runtimes.defaultVersion(kind)
@@ -364,14 +464,19 @@ private fun RuntimeCard(
                     val id = "${kind.key}:$version"
                     val installing = busyId == id
                     OutlinedButton(
-                        onClick = { controller.runtimes.install(kind, version) },
+                        onClick = {
+                            onInstallStarted()
+                            controller.runtimes.install(kind, version)
+                        },
                         enabled = !busy,
                         shape = RoundedCornerShape(8.dp),
                     ) {
                         Text(
                             when {
                                 installing -> "Installing…"
-                                version.isBlank() -> "Install"
+                                kind == RuntimeKind.HERMES -> "Install Hermes"
+                                kind == RuntimeKind.NINEROUTER -> "Install 9Router"
+                                version.isBlank() || version == "latest" || version == "system" -> "Install"
                                 else -> "Install $version"
                             },
                             style = MaterialTheme.typography.labelSmall,
@@ -406,7 +511,7 @@ private fun DatabasesList(state: ServerState, controller: ServerController) {
 }
 
 private fun supportsDefault(kind: RuntimeKind): Boolean = when (kind) {
-    RuntimeKind.PHP, RuntimeKind.NODE, RuntimeKind.GO -> true
+    RuntimeKind.PHP, RuntimeKind.NODE, RuntimeKind.GO, RuntimeKind.PYTHON -> true
     else -> false
 }
 
@@ -414,9 +519,11 @@ private fun description(kind: RuntimeKind): String = when (kind) {
     RuntimeKind.PHP -> "Install several PHP versions side by side from the Sury repository. The default one runs PHP-FPM."
     RuntimeKind.NODE -> "Node versions come from nvm. The stack's Node 22 at /usr/local/bin/node keeps running the demo app."
     RuntimeKind.GO -> "Official Go arm64 tarballs, kept in a GVM-style directory."
-    RuntimeKind.PYTHON -> "Optional. Uses uv with python-build-standalone; projects pick their own interpreter."
+    RuntimeKind.PYTHON -> "Debian's Python 3 with venv and pip. One click, then projects can use virtualenvs."
+    RuntimeKind.HERMES -> "Nous Research Hermes Agent in /opt/hermes, served on port 8642. Installs Python, a venv and the agent inside the chroot."
+    RuntimeKind.NINEROUTER -> "9Router: a local AI router (Node.js) on port 20128, reachable from this phone and the LAN."
     RuntimeKind.CADDY -> "A second web server. Switch to it in Settings; nginx stays installed."
-    RuntimeKind.MARIADB -> "MySQL-compatible database, bound to 127.0.0.1. Experimental under proot."
+    RuntimeKind.MARIADB -> "MySQL-compatible database, bound to 127.0.0.1."
     RuntimeKind.POSTGRES -> "Supervised SQL on 127.0.0.1:5432. Credentials are in /root/.avps/postgres.cnf."
     RuntimeKind.SSH -> "OpenSSH server for remote shell access. Enable and set the port in Settings."
     RuntimeKind.SUPERVISOR -> "Runs Laravel queue workers and other long-lived commands for projects."
@@ -427,4 +534,9 @@ private fun statusText(status: SvcStatus): String = when (status) {
     SvcStatus.STARTING -> "Starting"
     SvcStatus.ERROR -> "Process failed"
     SvcStatus.STOPPED -> "Stopped"
+}
+
+private fun copy(context: Context, text: String, label: String) {
+    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
 }

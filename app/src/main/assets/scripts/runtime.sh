@@ -1,5 +1,5 @@
 #!/bin/sh
-# AndroidVPS runtime manager. Runs inside Debian under proot as fake root.
+# AndroidVPS runtime manager. Runs inside the Debian chroot as real root.
 # Usage: runtime.sh <kind> <install|uninstall|default> <version>
 set -e
 
@@ -146,22 +146,25 @@ case "$KIND" in
     ;;
 
   python)
-    export PATH=/root/.local/bin:$PATH
-    if [ ! -x /root/.local/bin/uv ]; then
-      apt_prepare
-      curl -LsSf https://astral.sh/uv/install.sh | sh
-    fi
+    # Debian's own Python is what pip/venv users expect; uv is only used for extra versions.
     case "$ACTION" in
       install)
-        /root/.local/bin/uv python install "$VER"
-        echo "Python $VER installed"
+        apt_prepare
+        apt-get install -y --no-install-recommends python3 python3-venv python3-pip python3-dev
+        PY=$(python3 -c 'import platform; print(platform.python_version())' 2>/dev/null || true)
+        [ -n "$PY" ] || PY="3"
+        mkdir -p /root/.avps
+        echo "$PY" > /root/.avps/python.version
+        echo "Python $PY installed (venv + pip)"
         ;;
       uninstall)
-        /root/.local/bin/uv python uninstall "$VER" || true
-        echo "Python $VER removed"
+        apt-get purge -y python3 python3-venv python3-pip python3-dev || true
+        apt-get autoremove -y || true
+        rm -f /root/.avps/python.version
+        echo "Python 3 removed"
         ;;
       default)
-        echo "Python versions are selected per project; no global default."
+        echo "Python 3 (system) is the default interpreter"
         ;;
     esac
     ;;

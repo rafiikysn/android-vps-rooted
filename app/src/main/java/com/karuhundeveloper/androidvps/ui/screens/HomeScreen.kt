@@ -170,7 +170,13 @@ private fun SetupCard(phase: Rootfs.Phase, state: ServerState, controller: Serve
         Text("Set up Debian", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(6.dp))
         Text(
-            "One download, about 300 MB on disk. Debian runs inside the app with no root and no Termux.",
+            if (state.rootGranted) {
+                "A Debian 12 arm64 tree in ${state.rootfsPath}. An existing one (Termux, chroot-distro) " +
+                    "is adopted in place and is never downloaded again."
+            } else {
+                "This build needs root (Magisk/KernelSU/APatch). Grant it in Settings, then the " +
+                    "existing Debian at ${state.rootfsPath} is picked up automatically."
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = TextSecondary,
         )
@@ -240,7 +246,7 @@ private fun StackCard(state: ServerState, controller: ServerController) {
         Text("Install the stack", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(6.dp))
         Text(
-            "nginx on 8080, PHP 8 with SQLite, Node.js on 3000. MariaDB is optional and still experimental under proot.",
+            "nginx on 8080, PHP 8 with SQLite, Node.js on 3000. MariaDB is optional and stays on 127.0.0.1.",
             style = MaterialTheme.typography.bodyMedium,
             color = TextSecondary,
         )

@@ -73,7 +73,7 @@ data class Project(
 class ProjectManager(
     private val ctx: Context,
     private val paths: Paths,
-    private val proot: Proot,
+    private val chroot: Chroot,
     private val runtimes: RuntimeManager,
     private val rootfs: Rootfs,
 ) {
@@ -298,7 +298,7 @@ class ProjectManager(
         scope.launch {
             val usage = mutableMapOf<String, Long>()
             runCatching {
-                proot.run(
+                chroot.run(
                     listOf("/bin/sh", "-c", "du -sk /root/projects/* /mnt/projects/* 2>/dev/null"),
                 ) { line ->
                     val parts = line.trim().split(Regex("\\s+"), limit = 2)
@@ -587,7 +587,7 @@ class ProjectManager(
             _log.value = emptyList()
             append("Cloning ${project.gitUrl}…")
             val rc = runCatching {
-                proot.run(
+                chroot.run(
                     listOf(
                         "/usr/bin/git", "clone", "--depth", "1", "--",
                         project.gitUrl, project.path,
@@ -763,7 +763,7 @@ class ProjectManager(
     fun hostPath(project: Project): String = projectDir(project).path
 
     /**
-     * Extra proot mounts for projects on shared storage.
+     * Extra bind mounts for projects on shared storage.
      *
      * Android's shared storage (FUSE) does not support symlinks, so `python -m venv` cannot
      * create `.venv/lib64` and npm cannot create the `.bin` shims. Those folders are

@@ -1,12 +1,11 @@
 # Contributing
 
-Thanks for helping. AndroidVPS is a small project with a strong constraint: everything
-must work on an unrooted arm64 Android device, inside app-private storage, without systemd
-or Docker.
+Thanks for helping. This fork targets rooted arm64 Android devices and runs Debian in a
+native chroot, without systemd or Docker. See [docs/MODIFYING.md](docs/MODIFYING.md).
 
 ## Before you start
 
-- Read `DESIGN.md` and `docs/android.md`.
+- Read `docs/MODIFYING.md`.
 - Check open issues; say what you plan to change.
 - Keep changes focused. One feature or fix per pull request.
 
@@ -32,7 +31,7 @@ preferred; emulators hide Android's process killer and battery behaviour.
 
 ## Shell scripts
 
-`app/src/main/assets/scripts/` runs inside Debian as fake root.
+`app/src/main/assets/scripts/` runs inside Debian as root.
 
 - Use POSIX `sh`, not bash-only syntax, unless the script explicitly runs bash.
 - Set `DEBIAN_FRONTEND=noninteractive`.

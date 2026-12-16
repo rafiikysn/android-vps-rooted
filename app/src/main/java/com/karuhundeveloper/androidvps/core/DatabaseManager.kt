@@ -41,7 +41,7 @@ data class DatabaseState(
 class DatabaseManager(
     private val ctx: Context,
     private val paths: Paths,
-    private val proot: Proot,
+    private val chroot: Chroot,
 ) {
     private val _state = MutableStateFlow(DatabaseState(installed = installed()))
     val state: StateFlow<DatabaseState> = _state.asStateFlow()
@@ -179,7 +179,7 @@ class DatabaseManager(
         lines: MutableList<String>,
         onError: (String) -> Unit,
     ): Int = runCatching {
-        proot.run(
+        chroot.run(
             listOf(
                 "/usr/bin/mariadb",
                 "--defaults-extra-file=/root/.avps/mariadb.cnf",

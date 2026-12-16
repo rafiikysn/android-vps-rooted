@@ -1,5 +1,5 @@
 #!/bin/sh
-# AndroidVPS stack installer. Runs inside Debian under proot as fake root.
+# AndroidVPS stack installer. Runs inside the Debian chroot.
 set -e
 
 export DEBIAN_FRONTEND=noninteractive

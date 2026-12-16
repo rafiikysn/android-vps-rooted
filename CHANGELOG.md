@@ -4,6 +4,69 @@ All notable changes to AndroidVPS are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-16
+
+First release of the rooted fork by rafiikysn, modified from AndroidVPS v0.8.1. Entries
+below 1.0.0 are the original project's history.
+
+Rooted-only release. The proot engine is gone: Debian now runs in a native chroot with real
+root from Magisk/KernelSU/APatch, on the tree you already have.
+
+### Changed
+
+- **proot → chroot.** `Proot.kt`, `libproot.so` and `libproot-loader.so` are removed.
+  `core/Chroot.kt` builds `chroot` commands, `core/Root.kt` wraps libsu
+  (`requestRoot`/`exec`/`killTree`), `core/MountManager.kt` mounts `proc`/`sys`/`dev`/`dev/pts`
+  inside `unshare -m`, and `core/ServiceLock.kt` owns `chroot.pid`.
+- **Rootfs is adopted, not downloaded.** The path lives in `filesDir/rootfs_config.json`
+  (`rootfs_path`). `/data/local/debian` is adopted silently when valid; other candidates
+  (`/data/local/ubuntu`, `/data/local/arch`, `chroot-distro`, Termux proot-distro roots, the
+  old app-private tree) are offered in a dialog. Downloading only happens when nothing exists.
+  Nothing is ever created under `/data/local/vps`.
+- **One supervisor instead of per-service runners.** `ServerService` starts
+  `unshare -m` → mounts → `chroot … /etc/vps/start-all.sh`, which starts the services marked
+  `=1` in `services.conf`, writes `run/<id>.pid`, and stays alive to keep the namespace (and
+  therefore the mounts) up. Stop kills the whole process group and clears the pid files.
+- **Status comes from the device, not from preferences.** `core/Probe.kt` reads the tree,
+  `/proc/<pid>` and listening ports on every refresh; the UI shows Not installed /
+  Installed-stopped / Running from that. A tree started by `/data/adb/service.d` is detected
+  as Running and is not started twice.
+- **Python runtime** now installs Debian's `python3` + `python3-venv` + `python3-pip` and is
+  marked in `/root/.avps/python.version`, with Set default / Remove wired up.
+
+### Added
+
+- **Hermes AI (Nous Research)** runtime card and `scripts/install_hermes.sh`: python3 + venv
+  + pip + build tools, checkout in `/opt/hermes`, venv at `/opt/hermes/venv`, version marker,
+  `hermes=1` in `services.conf`, supervised entry on port 8642
+  (`hermes serve --host 0.0.0.0 --port 8642`).
+- **9Router** runtime card and `scripts/install_9router.sh`: Node.js/npm prepared when missing
+  (nvm PATH included), `npm install -g 9router`, binary + version verified, data kept in
+  `/opt/9router/data`, listens on `0.0.0.0:20128`, supervised entry + copyable endpoint in the
+  Processes tab.
+- **Per-service Auto-start switches** in Processes, written straight to
+  `$ROOTFS/etc/vps/services.conf`.
+- **Boot autostart** in Settings: writes `/data/adb/service.d/vps_autostart.sh` with the active
+  rootfs path baked in, waits out file-based encryption, checks `chroot.pid`, then mounts and
+  launches the supervisor; OFF removes the hook and the flag.
+- **Streaming install dialog** with a progress bar and the chroot log for every runtime
+  install.
+- `scripts/start-all.sh`, `scripts/ctl.sh`, `scripts/vps_autostart.sh` — bundled as assets by
+  a Gradle copy task and installed into `/etc/vps` on every start.
+
+### Security
+
+- Deleting or replacing the rootfs is refused while anything is still mounted inside it, so
+  shared storage cannot be wiped by accident.
+
+### Notes
+
+- Android-side scripts (`vps_autostart.sh`) use `#!/system/bin/sh`; the scripts that run
+  *inside* Debian (`start-all.sh`, `ctl.sh`, the installers) use `#!/bin/bash`, because
+  `/system/bin/sh` does not exist in the chroot and they need bash features.
+- The terminal tab drives a real PTY through the granted `su` binary (libsu 5's core module
+  has no duplex stream); every other command goes through libsu.
+
 ## [0.8.1] - 2026-12-15
 
 ### Fixed

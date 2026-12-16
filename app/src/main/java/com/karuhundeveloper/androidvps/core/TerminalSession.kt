@@ -4,18 +4,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.io.File
 
 /**
  * Interactive login shell inside Debian.
  *
  * The shell runs under `script`, which gives it a real PTY even though the app talks to it
- * through pipes. Line editing, colours and curses programs therefore behave normally.
+ * through pipes. Line editing, colours, Ctrl+C and curses programs therefore behave normally.
  * ANSI sequences are kept in the buffer and rendered by the terminal view; only the current
  * line is rewritten on `\r` so progress bars do not flood the transcript.
  */
 class TerminalSession(
-    private val proot: Proot,
+    private val chroot: Chroot,
     private val paths: Paths,
     private val title: String = "AndroidVPS terminal",
     private val workdir: String = "/root",
@@ -51,41 +50,46 @@ class TerminalSession(
     }
 
     private fun start() {
-        if (!File(paths.rootfs, "bin/bash").exists()) {
-            appendLine("Debian is not installed yet.")
+        val rootfs = chroot.rootfs()
+        if (!Root.exists("$rootfs/bin/bash")) {
+            appendLine("No Debian rootfs at $rootfs.")
             return
         }
-        val script = File(paths.rootfs, "usr/bin/script").exists()
+        val terminalEnv = env() +
+            mapOf("COLUMNS" to "100", "LINES" to "40", "TERM" to "xterm-256color")
         val shell = if (login) "bash -l" else "bash -i"
-        val argv = if (script) {
+        val argv = if (Root.exists("$rootfs/usr/bin/script")) {
             listOf("/usr/bin/script", "-q", "-f", "-c", shell, "/dev/null")
         } else {
             listOf("/bin/bash", if (login) "-l" else "-i")
         }
-        val p = try {
-            val env = env() + mapOf("COLUMNS" to "100", "LINES" to "40")
-            proot.start(argv, env, workdir)
+        val started = try {
+            chroot.openTerminal(argv, terminalEnv, workdir)
         } catch (e: Exception) {
             appendLine("Cannot start the shell: ${e.message}")
+            null
+        }
+        if (started == null) {
+            appendLine("Root is required. Grant it in Magisk/KernelSU/APatch and try again.")
             return
         }
-        process = p
+        process = started
         _running.value = true
         appendLine("— new session —")
-        reader = Thread({ readLoop(p) }, "avps-terminal").apply {
+        reader = Thread({ readLoop(started) }, "avps-terminal").apply {
             isDaemon = true
             start()
         }
     }
 
     private fun readLoop(p: Process) {
-        val buf = ByteArray(8192)
+        val buffer = ByteArray(8192)
         try {
             p.inputStream.use { input ->
                 while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    append(String(buf, 0, n, Charsets.UTF_8))
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    append(String(buffer, 0, read, Charsets.UTF_8))
                 }
             }
         } catch (_: Exception) {
@@ -175,7 +179,7 @@ class TerminalSession(
             "\u001B\\][^\u0007]*(?:\u0007|\u001B\\\\)" +
                 "|\u001B\\[[0-9;?]*[ -/]*[@-~]" +
                 "|\u001B[()][A-Za-z0-9]" +
-                "|\u001B[=>]"
+                "|\u001B[=>]",
         )
 
         fun stripAnsi(text: String): String = ANSI.replace(text, "")

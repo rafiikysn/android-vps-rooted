@@ -1,8 +1,6 @@
 package com.karuhundeveloper.androidvps.core
 
 import android.content.Context
-import android.system.Os
-import android.system.OsConstants
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.karuhundeveloper.androidvps.service.ServerService
@@ -17,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -34,6 +33,8 @@ data class ServiceUi(
     val status: SvcStatus = SvcStatus.STOPPED,
     val message: String? = null,
     val logs: List<String> = emptyList(),
+    val autoStart: Boolean = false,
+    val endpoint: String? = null,
 )
 
 data class ServerState(
@@ -59,8 +60,17 @@ data class ServerState(
     val mcpEndpoint: String? = null,
     val mcpError: String? = null,
     val error: String? = null,
+    // Root / chroot state
+    val rootGranted: Boolean = false,
+    val rootfsPath: String = RootfsStore.DEFAULT,
+    val rootfsReady: Boolean = false,
+    val chrootPid: Int? = null,
+    val rebootAutostart: Boolean = false,
+    val candidates: List<String> = emptyList(),
+    val adoptPath: String? = null,
 )
 
+/** One supervised program. Rendered into `/etc/vps/services.d/<id>.sh`. */
 private data class ServiceDef(
     val id: String,
     val label: String,
@@ -68,16 +78,21 @@ private data class ServiceDef(
     val port: Int?,
     val argv: List<String>,
     val env: Map<String, String> = emptyMap(),
-    val direct: Boolean = false,
     val workdir: String = "/root",
+    val autoStart: Boolean = false,
+    val endpoint: String? = null,
 )
 
 class ServerController(private val ctx: Context) {
 
     val paths = Paths(ctx).also { it.ensure() }
-    val proot = Proot(ctx, paths)
+    val chroot = Chroot(paths)
+    val fs = GuestFs(paths)
     val rootfs = Rootfs(ctx, paths)
-    val terminal = TerminalSession(proot, paths)
+    val lock = ServiceLock(paths)
+    val vps = VpsFiles(paths, chroot)
+    val prober = Prober(paths)
+    val terminal = TerminalSession(chroot, paths)
     val settings = Settings(ctx)
 
     private val secrets by lazy {
@@ -93,26 +108,28 @@ class ServerController(private val ctx: Context) {
         )
     }
 
-    val runtimes = RuntimeManager(ctx, paths, proot, rootfs)
-    val projects = ProjectManager(ctx, paths, proot, runtimes, rootfs)
-    val schedules = ScheduleManager(paths, proot, rootfs)
-    val databases = DatabaseManager(ctx, paths, proot)
-    val backups = BackupManager(paths, proot, projects, rootfs)
+    val runtimes = RuntimeManager(ctx, paths, chroot, rootfs, fs)
+    val projects = ProjectManager(ctx, paths, chroot, runtimes, rootfs)
+    val schedules = ScheduleManager(paths, chroot, rootfs)
+    val databases = DatabaseManager(ctx, paths, chroot)
+    val backups = BackupManager(paths, chroot, projects, rootfs)
     val tunnels = TunnelManager(ctx, paths, secrets)
     val health = HealthMonitor(projects)
     val metrics = MetricsSampler(paths) { serverRootPids() }
     val mcp = McpServer(this)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val runners = LinkedHashMap<String, Runner>()
     private val projectTerminals = mutableMapOf<String, TerminalSession>()
     private var stackJob: Job? = null
     private var rootfsJob: Job? = null
+    private var probeJob: Job? = null
+    private val starting = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    @Volatile
+    var lastProbe: Probe = Probe()
 
     private val _state = MutableStateFlow(
         ServerState(
-            phase = if (rootfs.installed) Rootfs.Phase.Ready else Rootfs.Phase.Absent,
-            stackInstalled = stackInstalled(),
             tokenSet = token().isNotBlank(),
             localIp = localIp(),
             webServer = settings.webServer,
@@ -123,114 +140,797 @@ class ServerController(private val ctx: Context) {
             mcpPort = settings.mcpPort,
             mcpAllowLan = settings.mcpAllowLan,
             mcpAllowShell = settings.mcpAllowShell,
-            activity = listOf("Ready. Install Debian to begin."),
-        )
+            rootfsPath = paths.rootfsPath,
+            activity = listOf("Starting up. Checking root access…"),
+        ),
     )
     val state: StateFlow<ServerState> = _state.asStateFlow()
 
     init {
         runtimes.onDefaultChanged = { kind ->
-            if (kind == RuntimeKind.PHP && _state.value.running) {
-                prepareRuntime()
-                runners["php"]?.stop()
-                startService("php")
+            if (kind == RuntimeKind.PHP) prepareRuntime()
+        }
+        runtimes.onChanged = {
+            scope.launch {
+                refreshState()
+                databases.refresh()
+            }
+        }
+        runtimes.onServiceInstalled = { kind ->
+            if (kind == RuntimeKind.HERMES || kind == RuntimeKind.NINEROUTER) {
+                vps.setEnabled(kind.key, true)
+                scope.launch { refreshState() }
             }
         }
         projects.onChanged = { change, id -> handleProjectChange(change, id) }
         projects.onStopService = { id -> stopService(id) }
-        // Shared-storage projects keep node_modules/.venv on app storage; proot needs the
-        // current bind list for every command, including terminals and one-off runs.
-        proot.extraBinds = { projects.dependencyBinds() }
+        chroot.extraBinds = { projects.dependencyBinds() }
         schedules.onChanged = {
             reconcile()
-            if (_state.value.running && schedules.jobs.value.any { it.enabled }) {
-                startService("cron")
-            }
+            if (_state.value.running) startService("cron")
         }
-        runtimes.onChanged = {
-            reconcile()
-            scope.launch { databases.refresh() }
-        }
-        tunnels.onApplied = {
-            if (_state.value.running) startService("tunnel")
-        }
+        tunnels.onApplied = { if (_state.value.running) startService("tunnel") }
         tunnels.onConnectorToken = { token -> setToken(token) }
         metrics.start(scope)
         health.start(scope) { _state.value.running }
-        killOrphans()
-        reconcile()
-        if (settings.mcpEnabled) startMcp()
+        scope.launch { bootstrap() }
+        startProbeLoop()
     }
 
-    /** Returns the interactive shell for a project, creating it on first use. */
-    fun projectTerminal(project: Project): TerminalSession = synchronized(projectTerminals) {
-        projectTerminals.getOrPut(project.id) {
-            TerminalSession(
-                proot = proot,
-                paths = paths,
-                title = "Project terminal · ${project.name}",
+    // ---- boot sequence ------------------------------------------------------------------
+
+    /** Root check, rootfs adoption, then the first status scan. */
+    private suspend fun bootstrap() {
+        val granted = Root.requestRoot()
+        _state.update { it.copy(rootGranted = granted) }
+        if (!granted) {
+            logActivity("Root is required. Grant it in Magisk/KernelSU/APatch, then reopen the app.")
+            _state.update { it.copy(phase = Rootfs.Phase.Absent) }
+            return
+        }
+        adoptConfiguredRootfs()
+        refreshState()
+    }
+
+    /**
+     * Chooses the tree to run.
+     *
+     * Priority 1 is the remembered path; then /data/local/debian, adopted silently because
+     * that is where Termux users already keep Debian. Other finds are offered in a dialog.
+     */
+    suspend fun adoptConfiguredRootfs() {
+        val stored = paths.store.stored()
+        if (stored != null && paths.store.isRootfs(stored)) {
+            adopt(stored, announce = false)
+            return
+        }
+        if (paths.store.isRootfs(RootfsStore.DEFAULT)) {
+            adopt(RootfsStore.DEFAULT, announce = true)
+            return
+        }
+        val found = withContext(Dispatchers.IO) {
+            val scanned = paths.store.scanFast().toMutableList()
+            if (paths.legacyRootfs.isDirectory) scanned += paths.legacyRootfs.path
+            scanned.distinct()
+        }
+        if (found.isEmpty()) {
+            _state.update {
+                it.copy(phase = Rootfs.Phase.Absent, rootfsReady = false, candidates = emptyList())
+            }
+            logActivity("No Linux tree found. Download Debian 12 arm64 to ${RootfsStore.DEFAULT}.")
+            return
+        }
+        _state.update {
+            it.copy(
+                candidates = found,
+                adoptPath = found.first(),
+                phase = Rootfs.Phase.Absent,
+                rootfsReady = false,
+            )
+        }
+        logActivity("Found ${found.size} existing rootfs. Pick one to adopt.")
+    }
+
+    /** Adopts an existing tree: no download, no reinstall, all files stay where they are. */
+    fun adopt(path: String) = adopt(path, announce = true)
+
+    private fun adopt(path: String, announce: Boolean) {
+        val clean = path.trimEnd('/')
+        paths.store.save(clean)
+        rootfs.refreshInstalled()
+        vps.ensureLayout()
+        vps.installScripts()
+        prepareAppWritable()
+        _state.update {
+            it.copy(
+                rootfsPath = clean,
+                rootfsReady = true,
+                phase = Rootfs.Phase.Ready,
+                candidates = emptyList(),
+                adoptPath = null,
+                stackInstalled = fs.exists("root/.avps-stack"),
+            )
+        }
+        if (announce) logActivity("Using existing Debian at $clean")
+        scope.launch {
+            // Probe first: service definitions are written from the fresh probe, so a tree
+            // that already has Hermes/9Router gets their entries on the very first pass.
+            refreshState()
+            projects.ensureConfigs()
+        }
+    }
+
+    fun dismissAdoption() {
+        _state.update { it.copy(candidates = emptyList(), adoptPath = null) }
+    }
+
+    /** Menu action: ask the root manager again after the user granted/denied it. */
+    fun requestRootAccess() {
+        _state.update { it.copy(activity = it.activity + "Requesting root access…") }
+        scope.launch { bootstrap() }
+    }
+
+    /** Fresh download into the configured path when nothing usable exists. */
+    fun installRootfs() {
+        if (rootfsJob?.isActive == true || _state.value.installing) return
+        rootfsJob = scope.launch {
+            val granted = Root.requestRoot()
+            if (!granted) {
+                _state.update { it.copy(error = "Root is required to install Debian into /data/local.") }
+                return@launch
+            }
+            val target = paths.store.stored() ?: RootfsStore.DEFAULT
+            _state.update { it.copy(installing = true, error = null) }
+            logActivity("Installing Debian 12 arm64 in $target…")
+            try {
+                rootfs.install(target) { phase -> _state.update { it.copy(phase = phase) } }
+                _state.update { it.copy(installing = false, phase = Rootfs.Phase.Ready) }
+                adopt(target, announce = false)
+                logActivity("Debian installed in $target")
+                runtimes.refresh(lastProbe)
+                projects.ensureConfigs()
+                reconcile()
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        installing = false,
+                        phase = Rootfs.Phase.Failed(e.message ?: "Install failed"),
+                        error = e.message,
+                    )
+                }
+                logActivity("Install failed: ${e.message}")
+            }
+        }
+    }
+
+    /** Installs nginx + PHP-FPM + Node demo + optional MariaDB inside the adopted tree. */
+    fun installStack(withMariaDb: Boolean) {
+        if (stackJob?.isActive == true || !rootfs.installed) return
+        stackJob = scope.launch {
+            _state.update { it.copy(stackInstalling = true, installLog = emptyList(), error = null) }
+            logActivity("Installing stack…")
+            val script = chroot.installScript("scripts/install-stack.sh", "/etc/vps/install-stack.sh")
+            if (!script) {
+                _state.update { it.copy(stackInstalling = false) }
+                logActivity("Could not stage the stack installer")
+                return@launch
+            }
+            val work = paths.workDir("stack")
+            val logFile = File(work, "stack.log").path
+            val doneFile = File(work, "stack.rc").path
+            val env = if (withMariaDb) "AVPS_MARIADB=1 " else "AVPS_MARIADB=0 "
+            chroot.spawn("${env}bash /etc/vps/install-stack.sh", logFile, doneFile)
+            var read = 0
+            var code: Int? = null
+            while (isActive && code == null) {
+                delay(700)
+                val lines = chroot.readLog(logFile, read)
+                if (lines.isNotEmpty()) {
+                    read += lines.size
+                    lines.forEach(::appendInstall)
+                }
+                code = chroot.doneCode(doneFile)
+            }
+            flushInstall()
+            if (code == 0) {
+                fs.writeText("root/.avps-stack", "1\n")
+                prepareRuntime()
+                appendInstall("Stack ready.")
+                _state.update { it.copy(stackInstalling = false, stackInstalled = true) }
+                logActivity("Stack installed")
+                refreshState()
+                projects.ensureConfigs()
+                reconcile()
+            } else {
+                appendInstall("Installer exited with code ${code ?: -1}")
+                _state.update { it.copy(stackInstalling = false) }
+                logActivity("Stack install failed ($code)")
+            }
+        }
+    }
+
+    // ---- supervisor ---------------------------------------------------------------------
+
+    /**
+     * Starts the chroot supervisor.
+     *
+     * One `unshare -m` process mounts the tree, writes `chroot.pid` and execs
+     * `/etc/vps/start-all.sh`, which starts every service marked `=1` in services.conf and
+     * then keeps the namespace alive. The app never starts daemons itself: if it is killed,
+     * the server keeps running exactly as it would after a reboot.
+     */
+    fun startAll() {
+        scope.launch {
+            if (!ensureReady()) return@launch
+            if (!starting.compareAndSet(false, true)) return@launch
+            try {
+                if (lock.runningPid() != null) {
+                    _state.update { it.copy(running = true) }
+                    logActivity("Server already running (pid ${lock.readPid()})")
+                    refreshState()
+                    return@launch
+                }
+                rootfs.refresh()
+                vps.installScripts()
+                ensureServiceDefs()
+                prepareRuntime()
+                projects.ensureConfigs()
+                schedules.writeCronFiles()
+                _state.update { it.copy(running = true, localIp = localIp(), error = null) }
+                ServerService.start(ctx)
+                val pid = launchSupervisor()
+                if (pid <= 0) {
+                    _state.update { it.copy(running = false, error = "Could not start the chroot supervisor") }
+                    logActivity("Supervisor failed to start. Check the boot log in the tree.")
+                    ServerService.stop(ctx)
+                    return@launch
+                }
+                logActivity("Chroot supervisor started (pid $pid)")
+                delay(1_200)
+                refreshState()
+            } finally {
+                starting.set(false)
+            }
+        }
+    }
+
+    fun stopAll() {
+        scope.launch {
+            val pid = lock.readPid()
+            lock.stop()
+            terminal.close()
+            closeProjectTerminals()
+            health.clear()
+            _state.update {
+                it.copy(
+                    running = false,
+                    chrootPid = null,
+                    services = it.services.map { service -> service.copy(status = SvcStatus.STOPPED) },
+                )
+            }
+            ServerService.stop(ctx)
+            logActivity(if (pid != null) "Server stopped (killed pid $pid)" else "Server stopped")
+            refreshState()
+        }
+    }
+
+    fun startService(id: String) {
+        scope.launch {
+            if (!ensureReady()) return@launch
+            if (lock.runningPid() == null) {
+                startAll()
+                delay(2_500)
+            }
+            val result = chroot.run(listOf("/bin/bash", "/etc/vps/ctl.sh", "start", id)) { line ->
+                if (line.isNotBlank()) logActivity("$id: ${line.take(140)}")
+            }
+            if (result != 0) logActivity("$id did not start (exit $result)")
+            refreshState()
+        }
+    }
+
+    fun stopService(id: String) {
+        scope.launch {
+            chroot.run(listOf("/bin/bash", "/etc/vps/ctl.sh", "stop", id)) { line ->
+                if (line.isNotBlank()) logActivity("$id: ${line.take(140)}")
+            }
+            refreshState()
+        }
+    }
+
+    /** Toggles one service's boot flag and writes services.conf immediately. */
+    fun setAutoStart(id: String, enabled: Boolean) {
+        vps.setEnabled(id, enabled)
+        _state.update { state ->
+            state.copy(services = state.services.map { if (it.id == id) it.copy(autoStart = enabled) else it })
+        }
+        logActivity("${if (enabled) "Auto-start on" else "Auto-start off"} for $id")
+    }
+
+    /** Global reboot switch: writes /data/adb/service.d/vps_autostart.sh. */
+    fun setRebootAutostart(enabled: Boolean) {
+        scope.launch {
+            if (!ensureReady()) return@launch
+            val result = vps.setRebootAutostart(enabled)
+            result.onSuccess {
+                _state.update { it.copy(rebootAutostart = enabled) }
+                logActivity(
+                    if (enabled) {
+                        "Boot autostart enabled. Active from the next reboot."
+                    } else {
+                        "Boot autostart disabled. Nothing starts after a reboot."
+                    },
+                )
+            }.onFailure { error ->
+                _state.update { it.copy(error = error.message) }
+                logActivity("Boot autostart failed: ${error.message}")
+            }
+        }
+    }
+
+    private fun launchSupervisor(): Int {
+        val rootfsPath = paths.rootfsPath.trimEnd('/')
+        val bootLog = "$rootfsPath/etc/vps/boot.log"
+        val command = MountManager.supervisorCommand(
+            rootfsPath,
+            shared = paths.shared.path,
+            projects = paths.sharedProjects.path.takeIf { paths.sharedProjects.isDirectory },
+        )
+        Root.mkdirs("$rootfsPath/etc/vps/run")
+        Root.exec("rm -f ${Root.q("$rootfsPath/etc/vps/chroot.pid")}")
+        val hasSetsid = Root.exec("command -v setsid >/dev/null && echo yes").lines.firstOrNull() == "yes"
+        val launcher = if (hasSetsid) "nohup setsid /system/bin/sh -c " else "nohup /system/bin/sh -c "
+        val wrapper = launcher + Root.q(command) +
+            " > " + Root.q(bootLog) + " 2>&1 < /dev/null & echo \$!"
+        val pid = Root.exec(wrapper).lines.firstOrNull()?.trim()?.toIntOrNull() ?: -1
+        // The supervisor writes chroot.pid itself; fall back to the launcher pid if it did not.
+        if (pid > 0 && Root.readText("$rootfsPath/etc/vps/chroot.pid") == null) {
+            Root.writeText("$rootfsPath/etc/vps/chroot.pid", "$pid\n")
+        }
+        return pid
+    }
+
+    // ---- runtime / service definitions ---------------------------------------------------
+
+    private var defsSignature: String? = null
+
+    /**
+     * Writes one definition file per service under `/etc/vps/services.d/` and fills in new
+     * ids in `services.conf`.
+     *
+     * Called from the 5-second probe loop, so it is a no-op unless something that affects a
+     * definition actually changed (installed runtime, port setting, project list, token).
+     */
+    private fun ensureServiceDefs() {
+        if (!rootfs.installed) return
+        val probe = lastProbe
+        val signature = buildString {
+            append(probe.osName).append('|')
+            append(probe.phpVersions).append(probe.nodeVersions).append('|')
+            append(probe.hasNginx).append(probe.hasSsh).append(probe.hasMariaDb)
+            append(probe.hasCaddy).append(probe.hasCron).append(probe.hasSupervisor)
+            append(probe.hasAppDemo).append(probe.hasPostgres).append('|')
+            append(probe.hermesVersion).append(probe.nineRouterVersion).append('|')
+            append(settings.webServer).append(settings.sshPort).append(settings.sshPasswordAuth)
+            append(token().isNotBlank()).append(schedules.cronInstalled).append('|')
+            for (project in projects.state.value) {
+                append(project.id).append(project.enabled).append(project.port)
+                append(project.version).append(project.command).append(project.path).append(';')
+            }
+        }
+        if (signature == defsSignature) return
+        val defaults = linkedMapOf<String, Boolean>()
+        fun define(
+            id: String,
+            label: String,
+            command: String,
+            workdir: String,
+            port: Int?,
+            autoStart: Boolean,
+            env: Map<String, String> = emptyMap(),
+        ) {
+            vps.writeServiceDef(id, label, command, workdir, port, env)
+            defaults[id] = autoStart
+        }
+
+        val webId = if (settings.webServer == "caddy" && probe.hasCaddy) "caddy" else "nginx"
+        if (webId == "caddy") {
+            define(
+                "caddy", "Caddy",
+                "/usr/local/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile",
+                "/", 8080, true,
+            )
+        } else if (probe.hasNginx) {
+            define("nginx", "nginx", "/usr/sbin/nginx -g 'daemon off;'", "/", 8080, true)
+        }
+        phpBinary(probe)?.let { php ->
+            define("php", "PHP-FPM", "$php -F -R", "/", null, true)
+        }
+        if (probe.hasAppDemo) {
+            val node = if (probe.hasUsrLocalNode) "/usr/local/bin/node" else "/usr/bin/node"
+            define("node", "Node.js", "$node /root/app/server.js", "/root/app", 3000, true)
+        }
+        if (probe.hasMariaDb) {
+            define(
+                "mariadb", "MariaDB",
+                "/usr/sbin/mariadbd --user=root --datadir=/var/lib/mysql " +
+                    "--socket=/run/mysqld/mysqld.sock --port=3306 --bind-address=127.0.0.1 " +
+                    "--innodb-use-native-aio=0",
+                "/", 3306, false,
+            )
+        }
+        if (probe.hasSsh) {
+            define(
+                "ssh", "OpenSSH",
+                "/usr/sbin/sshd -D -p ${settings.sshPort} -o UsePAM=no -o PermitRootLogin=yes " +
+                    "-o StrictModes=no -o PasswordAuthentication=" +
+                    (if (settings.sshPasswordAuth) "yes" else "no"),
+                "/", settings.sshPort, true,
+            )
+        }
+        if (probe.hasCron && schedules.cronInstalled) {
+            define("cron", "Cron", "/usr/sbin/cron -f", "/", null, true)
+        }
+        if (probe.hasSupervisor && projects.state.value.any { it.enabled && it.isWorker }) {
+            define(
+                "supervisord", "Supervisor",
+                "/usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf", "/", null, true,
+            )
+        }
+        probe.hermesVersion?.let {
+            define(
+                "hermes", "Hermes AI",
+                "${probe.hermesBin} serve --host 0.0.0.0 --port 8642",
+                "/root", 8642, true,
+                env = mapOf("HOME" to "/root", "HERMES_HOME" to "/root/.hermes"),
+            )
+        }
+        probe.nineRouterVersion?.let {
+            define(
+                "9router", "9Router", probe.nineRouterBin ?: "9router", "/root", 20128, true,
+                env = mapOf(
+                    "PORT" to "20128",
+                    "HOST" to "0.0.0.0",
+                    "HOME" to "/root",
+                ) + if (Root.exists("${paths.rootfsPath.trimEnd('/')}/opt/9router/data")) {
+                    // Only the app's installer uses this folder; manual installs keep their own.
+                    mapOf("NINEROUTER_DATA_DIR" to "/opt/9router/data")
+                } else {
+                    emptyMap()
+                },
+            )
+        }
+        if (token().isNotBlank() && File(paths.exe("cloudflared")).exists()) {
+            chroot.copyHostFile(paths.exe("cloudflared"), "/usr/local/bin/cloudflared")
+            define(
+                "tunnel", "Cloudflare Tunnel",
+                "/usr/local/bin/cloudflared tunnel --no-autoupdate run --token ${token()}",
+                "/", null, true,
+            )
+        }
+        // Project processes are ordinary supervised services too.
+        for (project in projects.state.value.filter { it.enabled && it.hasProcess }) {
+            val argv = projects.processArgv(project)
+            if (argv.isEmpty()) continue
+            vps.writeServiceDef(
+                id = project.serviceId,
+                label = project.name,
+                command = argv.joinToString(" ") { Root.q(it) },
                 workdir = project.path,
-                login = false,
-                env = { projects.find(project.id)?.let { projects.processEnv(it) } ?: emptyMap() },
+                port = project.port,
+                env = projects.processEnv(project),
+            )
+            defaults[project.serviceId] = true
+        }
+        vps.applyDefaults(defaults)
+        defsSignature = signature
+    }
+
+    private fun phpBinary(probe: Probe): String? {
+        val version = runtimes.defaultVersion(RuntimeKind.PHP)
+        if (version != null && probe.phpVersions.contains(version)) return "/usr/sbin/php-fpm$version"
+        val any = probe.phpVersions.maxOrNull() ?: return null
+        return "/usr/sbin/php-fpm$any"
+    }
+
+    /**
+     * Hands the app ownership of the folders whose config the Kotlin generators write directly
+     * (nginx/Caddy vhosts, supervisor programs, cron files, project scaffolding).
+     *
+     * They live inside a root-owned tree, so without this a `File.writeText()` would fail with
+     * EACCES. Chowning to the app uid keeps the tree root-owned while letting the generators
+     * work unchanged, and root-created files are re-chowned on every adoption.
+     */
+    private fun prepareAppWritable() {
+        val root = paths.rootfsPath.trimEnd('/')
+        val uid = android.os.Process.myUid()
+        val dirs = listOf(
+            "etc/nginx/conf.d", "etc/caddy/conf.d", "etc/supervisor/conf.d", "etc/cron.d",
+            "root/.avps", "root/app", "var/www/html", "root/projects", "var/log/nginx",
+        )
+        val script = buildString {
+            append("chmod o+x ").append(Root.q(root)).append("; ")
+            for (dir in dirs) {
+                val path = Root.q("$root/$dir")
+                append("mkdir -p ").append(path).append("; ")
+                append("chown -R $uid:$uid ").append(path).append(" 2>/dev/null; ")
+                append("chmod -R u+rwX ").append(path).append(" 2>/dev/null; ")
+            }
+            append("true")
+        }
+        Root.exec(script)
+    }
+
+    private fun prepareRuntime() {
+        if (!rootfs.installed) return
+        for (dir in listOf(
+            "run/php", "run/mysqld", "run/postgresql", "run/sshd", "var/log/nginx",
+            "var/log/postgresql", "var/www/html", "var/lib/mysql", "root/app",
+            "etc/nginx/conf.d", "etc/caddy/conf.d", "root/.avps/workers", "root/.avps/logs",
+            "root/.avps/logs/jobs", "root/.avps/jobs", "etc/supervisor/conf.d", "etc/cron.d",
+            "etc/vps/run", "var/log/avps",
+        )) {
+            fs.mkdirs(dir)
+        }
+        syncPhpSocket()
+        ensureCaddyImport()
+    }
+
+    private fun ensureCaddyImport() {
+        val text = fs.readText("etc/caddy/Caddyfile") ?: return
+        if (!text.contains("import /etc/caddy/conf.d/*.caddy")) {
+            fs.writeText("etc/caddy/Caddyfile", text.trimEnd() + "\nimport /etc/caddy/conf.d/*.caddy\n")
+        }
+    }
+
+    /** nginx points at /run/php/php-fpm.sock; keep it linked to the default PHP version. */
+    private fun syncPhpSocket() {
+        val version = runtimes.defaultVersion(RuntimeKind.PHP) ?: return
+        chroot.shell(
+            "mkdir -p /run/php; rm -f /run/php/php-fpm.sock; " +
+                "ln -sf /run/php/php$version-fpm.sock /run/php/php-fpm.sock",
+        ) { }
+    }
+
+    private fun handleProjectChange(change: ProjectChange, projectId: String?) {
+        ensureServiceDefs()
+        reconcile()
+        when (change) {
+            ProjectChange.REMOVED -> projectId?.let { closeProjectTerminal(it) }
+            ProjectChange.REFRESHED -> closeProjectTerminals()
+            else -> Unit
+        }
+        if (_state.value.running) {
+            when (change) {
+                ProjectChange.STOPPED, ProjectChange.REMOVED -> projectId?.let { stopService(it) }
+                ProjectChange.RESTARTED -> {
+                    if (projectId != null) {
+                        stopService(projectId)
+                        startService(projectId)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        if (_state.value.running) {
+            reloadWebServer()
+            reloadSupervisor()
+        }
+    }
+
+    private var reloadJob: Job? = null
+
+    /** Ask the active web server to reread its vhost directory. */
+    private fun reloadWebServer() {
+        if (!_state.value.running) return
+        reloadJob?.cancel()
+        reloadJob = scope.launch {
+            if (settings.webServer == "caddy") {
+                chroot.run(
+                    listOf(
+                        "/usr/local/bin/caddy", "reload", "--config", "/etc/caddy/Caddyfile",
+                        "--adapter", "caddyfile",
+                    ),
+                ) { line -> if (line.isNotBlank()) logActivity("caddy: ${line.take(140)}") }
+            } else {
+                var failed: String? = null
+                val test = chroot.run(listOf("/usr/sbin/nginx", "-t")) { line ->
+                    if (line.contains("emerg") || line.contains("error")) failed = line
+                }
+                if (test == 0) {
+                    chroot.run(listOf("/usr/sbin/nginx", "-s", "reload")) { line ->
+                        if (line.isNotBlank()) logActivity("nginx: ${line.take(140)}")
+                    }
+                } else {
+                    logActivity("nginx config test failed: ${failed ?: "exit $test"}")
+                }
+            }
+        }
+    }
+
+    /** supervisord only rereads program blocks when told to. */
+    private fun reloadSupervisor() {
+        if (!projects.state.value.any { it.enabled && it.isWorker }) return
+        if (!_state.value.services.any { it.id == "supervisord" && it.status == SvcStatus.RUNNING }) return
+        scope.launch {
+            delay(1_500)
+            chroot.run(listOf("/usr/bin/supervisorctl", "update")) { line ->
+                if (line.isNotBlank()) logActivity("supervisor: ${line.take(140)}")
+            }
+        }
+    }
+
+    // ---- probing ------------------------------------------------------------------------
+
+    private fun startProbeLoop() {
+        if (probeJob?.isActive == true) return
+        probeJob = scope.launch {
+            while (isActive) {
+                refreshState()
+                delay(PROBE_INTERVAL)
+            }
+        }
+    }
+
+    /** Reads files, pids and ports; every UI state change comes from here. */
+    suspend fun refreshState() {
+        if (!Root.hasShell()) return
+        val probe = withContext(Dispatchers.IO) { prober.probe() }
+        lastProbe = probe
+        rootfs.installed = probe.rootfsReady
+        runtimes.refresh(probe)
+        // Definitions follow the probe: Hermes/9Router show up in Processes the moment they
+        // are installed, and a service removed by hand disappears on the next refresh.
+        ensureServiceDefs()
+        val defs = buildDefs(probe)
+        val existing = _state.value.services.associateBy { it.id }
+        val services = defs.map { def ->
+            val running = probe.isRunning(def.id)
+            val previous = existing[def.id]
+            ServiceUi(
+                id = def.id,
+                label = def.label,
+                detail = def.detail,
+                port = def.port,
+                status = if (running) SvcStatus.RUNNING else SvcStatus.STOPPED,
+                message = previous?.message,
+                logs = previous?.logs.orEmpty(),
+                autoStart = probe.isEnabled(def.id) || (probe.flags[def.id] == null && def.autoStart),
+                endpoint = def.endpoint,
+            )
+        }
+        _state.update {
+            it.copy(
+                services = services,
+                running = probe.chrootPid != null,
+                chrootPid = probe.chrootPid,
+                rootfsPath = probe.rootfsPath,
+                rootfsReady = probe.rootfsReady,
+                phase = if (probe.rootfsReady) Rootfs.Phase.Ready else it.phase,
+                rebootAutostart = probe.rebootAutostart,
+                stackInstalled = if (probe.rootfsReady) fs.exists("root/.avps-stack") else false,
+                localIp = localIp(),
             )
         }
     }
 
-    fun closeProjectTerminal(id: String) {
-        synchronized(projectTerminals) { projectTerminals.remove(id)?.close() }
+    private fun buildDefs(probe: Probe): List<ServiceDef> {
+        if (!probe.rootfsReady) return emptyList()
+        val defs = mutableListOf<ServiceDef>()
+        if (settings.webServer == "caddy" && probe.hasCaddy) {
+            defs += ServiceDef("caddy", "Caddy", "Web server · port 8080", 8080, listOf("caddy"))
+        } else if (probe.hasNginx) {
+            defs += ServiceDef("nginx", "nginx", "Web server · port 8080", 8080, listOf("nginx"), autoStart = true)
+        }
+        phpBinary(probe)?.let { bin ->
+            val ver = runtimes.defaultVersion(RuntimeKind.PHP) ?: "default"
+            defs += ServiceDef(
+                "php", "PHP-FPM", "FastCGI · /run/php/php$ver-fpm.sock", null, listOf(bin),
+                autoStart = true,
+            )
+        }
+        if (probe.hasAppDemo) {
+            defs += ServiceDef("node", "Node.js", "Demo app · port 3000", 3000, listOf("node"), autoStart = true)
+        }
+        if (probe.hasMariaDb) {
+            defs += ServiceDef("mariadb", "MariaDB", "SQL · port 3306", 3306, listOf("mariadbd"))
+        }
+        if (probe.hasPostgres) {
+            defs += ServiceDef("postgres", "PostgreSQL", "SQL · port 5432", 5432, listOf("postgres"))
+        }
+        if (schedules.cronInstalled && schedules.jobs.value.any { it.enabled }) {
+            defs += ServiceDef("cron", "Cron", "Scheduled jobs", null, listOf("cron"), autoStart = true)
+        }
+        if (probe.hasSsh) {
+            defs += ServiceDef(
+                "ssh", "OpenSSH", "Remote shell · port ${settings.sshPort}", settings.sshPort,
+                listOf("sshd"), autoStart = true,
+            )
+        }
+        if (projects.state.value.any { it.enabled && it.isWorker } && probe.hasSupervisor) {
+            defs += ServiceDef("supervisord", "Supervisor", "Workers", null, listOf("supervisord"), autoStart = true)
+        }
+        probe.hermesVersion?.let { version ->
+            defs += ServiceDef(
+                "hermes", "Hermes AI", "Nous Research agent · port 8642", 8642,
+                listOfNotNull(probe.hermesBin), autoStart = true,
+                endpoint = "http://127.0.0.1:8642",
+            )
+        }
+        probe.nineRouterVersion?.let { version ->
+            defs += ServiceDef(
+                "9router", "9Router", "AI router · port 20128 ($version)", 20128,
+                listOf("9router"), autoStart = true,
+                endpoint = "http://127.0.0.1:20128",
+            )
+        }
+        if (token().isNotBlank()) {
+            defs += ServiceDef("tunnel", "Cloudflare Tunnel", "Connector · token", null, listOf("cloudflared"), autoStart = true)
+        }
+        for (project in projects.state.value.filter { it.enabled && it.hasProcess }) {
+            defs += ServiceDef(
+                id = project.serviceId,
+                label = project.name,
+                detail = "${project.runtime.label} · port ${project.port}",
+                port = project.port,
+                argv = projects.processArgv(project),
+                env = projects.processEnv(project),
+                workdir = project.path,
+                autoStart = true,
+            )
+        }
+        return defs
     }
 
-    private fun closeProjectTerminals() {
-        synchronized(projectTerminals) {
-            projectTerminals.values.forEach { it.close() }
-            projectTerminals.clear()
+    fun reconcile() {
+        ensureServiceDefs()
+        _state.update { state ->
+            state.copy(services = buildDefs(lastProbe).map { def ->
+                val running = lastProbe.isRunning(def.id)
+                state.services.firstOrNull { it.id == def.id }?.copy(
+                    label = def.label,
+                    detail = def.detail,
+                    port = def.port,
+                    status = if (running) SvcStatus.RUNNING else SvcStatus.STOPPED,
+                ) ?: ServiceUi(
+                    id = def.id,
+                    label = def.label,
+                    detail = def.detail,
+                    port = def.port,
+                    autoStart = lastProbe.isEnabled(def.id) || def.autoStart,
+                    endpoint = def.endpoint,
+                )
+            })
         }
     }
 
-    /** Roots for the CPU sampler: the app process plus every supervised tree. */
-    private fun serverRootPids(): List<Int> = buildList {
-        add(android.os.Process.myPid())
-        terminal.pid()?.let { add(it) }
-        synchronized(projectTerminals) {
-            projectTerminals.values.forEach { session -> session.pid()?.let { add(it) } }
+    // ---- settings / misc ----------------------------------------------------------------
+
+    private suspend fun ensureReady(): Boolean {
+        if (!Root.hasShell()) {
+            val granted = Root.requestRoot()
+            _state.update { it.copy(rootGranted = granted) }
+            if (!granted) {
+                logActivity("Root is required.")
+                return false
+            }
         }
-        for (runner in runners.values) runner.pid()?.let { add(it) }
+        if (!rootfs.refreshInstalled()) {
+            _state.update { it.copy(rootfsReady = false) }
+            logActivity("No Debian rootfs at ${paths.rootfsPath}.")
+            return false
+        }
+        _state.update { it.copy(rootfsReady = true, rootfsPath = paths.rootfsPath) }
+        return true
     }
 
-    /**
-     * proot's tracees can outlive a force-stopped app. At process start every other process
-     * with our uid is a leftover from the previous run, so remove it before binding ports.
-     */
-    private fun killOrphans() {
-        val myPid = android.os.Process.myPid()
-        val myUid = android.os.Process.myUid()
-        val keep = setOfNotNull(myPid, terminal.pid())
-        var killed = 0
-        File("/proc").listFiles()?.forEach { dir ->
-            val pid = dir.name.toIntOrNull() ?: return@forEach
-            if (pid in keep) return@forEach
-            val uid = runCatching {
-                File(dir, "status").useLines { lines ->
-                    lines.firstOrNull { it.startsWith("Uid:") }
-                        ?.trim()?.split(Regex("\\s+"))?.getOrNull(1)?.toInt()
-                }
-            }.getOrNull()
-            // A tracee under proot can be ptraced in a way that hides its status from
-            // another process. Fall back to the command line for known guest programs.
-            if (uid != null && uid != myUid) return@forEach
-            if (uid == null && !looksLikeGuestProcess(dir)) return@forEach
-            if (runCatching { Os.kill(pid, OsConstants.SIGKILL) }.isSuccess) killed++
+    fun setRootfsPath(path: String) {
+        val clean = path.trimEnd('/')
+        if (!Root.exists("$clean/etc/os-release")) {
+            _state.update { it.copy(error = "$clean has no /etc/os-release") }
+            return
         }
-        if (killed > 0) logActivity("Cleaned up $killed leftover processes")
-    }
-
-    private fun looksLikeGuestProcess(dir: File): Boolean {
-        val comm = runCatching { File(dir, "comm").readText().trim() }.getOrDefault("")
-        val cmd = runCatching {
-            File(dir, "cmdline").readText().replace('\u0000', ' ')
-        }.getOrDefault("")
-        val haystack = "$comm $cmd".lowercase()
-        return GUEST_MARKERS.any { haystack.contains(it) }
+        adopt(clean)
     }
 
     fun token(): String = runCatching { secrets.getString("cf_token", "").orEmpty() }.getOrDefault("")
@@ -239,42 +939,39 @@ class ServerController(private val ctx: Context) {
         val token = value.trim()
         runCatching { secrets.edit().putString("cf_token", token).apply() }
         _state.update { it.copy(tokenSet = token.isNotBlank()) }
-        runners["tunnel"]?.stop()
+        ensureServiceDefs()
         reconcile()
-        if (token.isNotBlank() && _state.value.running) {
-            startService("tunnel")
-        }
+        if (token.isNotBlank() && _state.value.running) startService("tunnel")
     }
 
     fun setWebServer(value: String) {
         if (value == settings.webServer) return
         settings.webServer = value
         _state.update { it.copy(webServer = value) }
-        prepareRuntime()
-        runners[if (value == "caddy") "nginx" else "caddy"]?.stop()
+        ensureServiceDefs()
         reconcile()
-        if (_state.value.running) startService(value)
+        if (_state.value.running) {
+            stopService(if (value == "caddy") "nginx" else "caddy")
+            startService(value)
+        }
         logActivity("Web server set to $value")
     }
 
     fun setSshEnabled(enabled: Boolean) {
         settings.sshEnabled = enabled
         _state.update { it.copy(sshEnabled = enabled) }
+        ensureServiceDefs()
         reconcile()
-        if (!enabled) {
-            runners["ssh"]?.stop()
-        } else if (_state.value.running) {
-            startService("ssh")
-        }
+        if (!enabled) stopService("ssh") else if (_state.value.running) startService("ssh")
         logActivity(if (enabled) "SSH enabled" else "SSH disabled")
     }
 
     fun setSshPasswordAuth(enabled: Boolean) {
         settings.sshPasswordAuth = enabled
         _state.update { it.copy(sshPasswordAuth = enabled) }
-        reconcile()
+        ensureServiceDefs()
         if (settings.sshEnabled && _state.value.running) {
-            runners["ssh"]?.stop()
+            stopService("ssh")
             startService("ssh")
         }
     }
@@ -283,9 +980,9 @@ class ServerController(private val ctx: Context) {
         val safe = port.coerceIn(1024, 65535)
         settings.sshPort = safe
         _state.update { it.copy(sshPort = safe) }
-        reconcile()
+        ensureServiceDefs()
         if (settings.sshEnabled && _state.value.running) {
-            runners["ssh"]?.stop()
+            stopService("ssh")
             startService("ssh")
         }
     }
@@ -341,11 +1038,7 @@ class ServerController(private val ctx: Context) {
     private fun startMcp() {
         val error = mcp.start(settings.mcpPort, settings.mcpAllowLan)
         _state.update {
-            it.copy(
-                mcpRunning = mcp.running.value,
-                mcpEndpoint = mcp.endpoint.value,
-                mcpError = error,
-            )
+            it.copy(mcpRunning = mcp.running.value, mcpEndpoint = mcp.endpoint.value, mcpError = error)
         }
     }
 
@@ -354,140 +1047,60 @@ class ServerController(private val ctx: Context) {
         _state.update { it.copy(mcpRunning = false, mcpEndpoint = null, mcpError = null) }
     }
 
-    fun installRootfs() {
-        if (rootfsJob?.isActive == true || _state.value.installing) return
-        rootfsJob = scope.launch {
-            _state.update { it.copy(installing = true, error = null) }
-            logActivity("Installing Debian…")
-            try {
-                rootfs.install { phase -> _state.update { it.copy(phase = phase) } }
-                _state.update {
-                    it.copy(
-                        phase = Rootfs.Phase.Ready,
-                        installing = false,
-                        stackInstalled = stackInstalled(),
-                    )
-                }
-                _state.update { it.copy(activity = emptyList()) }
-                logActivity("Debian installed")
-                runtimes.refresh()
-                projects.ensureConfigs()
-                reconcile()
-            } catch (e: Exception) {
-                _state.update {
-                    it.copy(
-                        installing = false,
-                        phase = Rootfs.Phase.Failed(e.message ?: "Install failed"),
-                        error = e.message,
-                    )
-                }
-                logActivity("Install failed: ${e.message}")
-            }
-        }
-    }
-
-    fun installStack(withMariaDb: Boolean) {
-        if (stackJob?.isActive == true || !rootfs.installed) return
-        stackJob = scope.launch {
-            _state.update { it.copy(stackInstalling = true, installLog = emptyList(), error = null) }
-            logActivity("Installing stack…")
-            try {
-                val script = File(paths.scripts, "install-stack.sh")
-                ctx.assets.open("scripts/install-stack.sh").use { input ->
-                    script.outputStream().use { input.copyTo(it) }
-                }
-                script.setExecutable(true)
-                val rc = proot.run(
-                    listOf("/bin/sh", "/mnt/shared/scripts/install-stack.sh"),
-                    mapOf("AVPS_MARIADB" to if (withMariaDb) "1" else "0"),
-                ) { line -> appendInstall(line) }
-                flushInstall()
-                if (rc == 0) {
-                    File(paths.rootfs, "root/.avps-stack").writeText("1\n")
-                    prepareRuntime()
-                    appendInstall("Stack ready.")
-                    _state.update { it.copy(stackInstalling = false, stackInstalled = true) }
-                    logActivity("Stack installed")
-                    runtimes.refresh()
-                    projects.ensureConfigs()
-                    reconcile()
-                } else {
-                    appendInstall("Installer exited with code $rc")
-                    _state.update { it.copy(stackInstalling = false) }
-                    logActivity("Stack install failed ($rc)")
-                }
-            } catch (e: Exception) {
-                flushInstall()
-                appendInstall("Installer failed: ${e.message}")
-                _state.update { it.copy(stackInstalling = false) }
-                logActivity("Stack install failed: ${e.message}")
-            }
-        }
-    }
-
-    fun startAll() {
-        if (!rootfs.installed) return
-        rootfs.refresh()
-        prepareRuntime()
-        Logs.rotateAll(File(paths.rootfs, "var/log/nginx"))
-        schedules.writeCronFiles()
-        projects.ensureConfigs()
-        reconcile()
-        _state.update { it.copy(running = true, localIp = localIp(), error = null) }
-        ServerService.start(ctx)
-        for (def in buildDefs()) runner(def).start()
-        logActivity("Server started")
-    }
-
-    fun stopAll() {
-        for (runner in runners.values.toList()) runner.stop()
-        health.clear()
-        _state.update { it.copy(running = false) }
-        ServerService.stop(ctx)
-        logActivity("Server stopped")
-    }
-
-    fun startService(id: String) {
-        if (!_state.value.running) {
-            startAll()
-            return
-        }
-        val def = buildDefs().firstOrNull { it.id == id } ?: return
-        runner(def).start()
-    }
-
-    fun stopService(id: String) {
-        runners[id]?.stop()
-    }
-
+    /** Wipes the active tree. Only offered while the server is stopped. */
     fun reset() {
         stopAll()
         closeProjectTerminals()
-        projects.clear()
-        runners.clear()
-        val job = scope.launch {
+        val target = paths.rootfsPath.trimEnd('/')
+        rootfsJob = scope.launch {
             _state.update { it.copy(installing = true, phase = Rootfs.Phase.Absent) }
-            runCatching {
-                ProcessBuilder("/system/bin/rm", "-rf", "--", paths.rootfs.path).start().waitFor()
+            lock.stop()
+            val removed = Root.removeUnlessMounted(target)
+            if (!removed.ok) {
+                _state.update { it.copy(installing = false) }
+                logActivity(
+                    if (removed.code == 3) "Not removed: something is still mounted in $target. Reboot and retry."
+                    else "Could not remove $target",
+                )
+                refreshState()
+                return@launch
             }
+            projects.clear()
+            Root.exec("rm -rf ${Root.q("$target.staging")}")
             runCatching { File(paths.tmp, "debian-arm64.tar.xz").delete() }
+            rootfs.installed = false
             _state.update {
                 ServerState(
-                    phase = Rootfs.Phase.Absent,
                     tokenSet = token().isNotBlank(),
                     localIp = localIp(),
+                    rootfsPath = paths.rootfsPath,
+                    rootGranted = it.rootGranted,
                     activity = listOf("Root filesystem removed."),
                 )
             }
+            logActivity("Removed $target")
+            refreshState()
         }
-        rootfsJob = job
     }
 
     fun exportLogs(): String = buildString {
         appendLine("AndroidVPS diagnostics")
-        appendLine("phase=${_state.value.phase}")
-        appendLine("stack=${_state.value.stackInstalled} running=${_state.value.running}")
+        appendLine("root=${Root.isRoot()} rootfs=${paths.rootfsPath} ready=${lastProbe.rootfsReady}")
+        appendLine("chrootPid=${lastProbe.chrootPid} rebootAutostart=${lastProbe.rebootAutostart}")
+        appendLine("os=${lastProbe.osName}")
         appendLine("ip=${_state.value.localIp}")
+        appendLine()
+        appendLine("== services ==")
+        for (service in _state.value.services) {
+            appendLine(
+                "${service.id} status=${service.status} port=${service.port} " +
+                    "autostart=${service.autoStart} pid=${lastProbe.servicePids[service.id]}",
+            )
+        }
+        appendLine()
+        appendLine("== boot log ==")
+        Root.readText("${paths.rootfsPath.trimEnd('/')}/etc/vps/boot.log")?.lines()
+            ?.takeLast(60)?.forEach { appendLine(it) }
         appendLine()
         appendLine("== activity ==")
         _state.value.activity.forEach(::appendLine)
@@ -502,320 +1115,39 @@ class ServerController(private val ctx: Context) {
                     "mode=${project.mode.key} port=${project.port} enabled=${project.enabled} path=${project.path}",
             )
         }
-        appendLine()
-        appendLine("== project operations ==")
-        projects.log.value.forEach(::appendLine)
-        appendLine()
-        appendLine("== scheduled jobs ==")
-        appendLine("cron=${schedules.cronInstalled} jobs=${schedules.jobs.value.size}")
-        schedules.jobs.value.forEach {
-            appendLine("${it.name} schedule=${it.schedule} enabled=${it.enabled} wd=${it.workdir} cmd=${it.command}")
-        }
-        appendLine()
-        val pgVersion = File(paths.rootfs, "usr/lib/postgresql").list()
-            ?.filter { it.toIntOrNull() != null }?.maxByOrNull { it.toInt() }
-        appendLine("== databases ==")
-        appendLine(
-            "mariadb=${File(paths.rootfs, "usr/sbin/mariadbd").exists()} " +
-                "postgres=${pgVersion != null && File(paths.rootfs, "var/lib/postgresql/$pgVersion/main/PG_VERSION").exists()} " +
-                "pg_version=${pgVersion ?: "none"}",
-        )
-        appendLine()
-        appendLine("== tunnel routes ==")
-        val tunnelState = tunnels.state.value
-        appendLine(
-            "api=${tunnelState.apiTokenSet} account=${tunnelState.accountName} " +
-                "tunnel=${tunnelState.tunnelName} routes=${tunnelState.routes.size}",
-        )
-        tunnelState.log.forEach(::appendLine)
-        for (service in _state.value.services) {
-            appendLine()
-            appendLine("== ${service.id} ==")
-            service.logs.forEach(::appendLine)
-        }
     }
 
-    fun reconcile() {
-        val defs = buildDefs()
-        val existing = _state.value.services.associateBy { it.id }
-        val list = defs.map { def ->
-            existing[def.id]?.copy(label = def.label, detail = def.detail, port = def.port)
-                ?: ServiceUi(def.id, def.label, def.detail, def.port)
-        }
-        _state.update { it.copy(services = list) }
-        for ((id, runner) in runners.toList()) {
-            if (defs.none { it.id == id }) {
-                runner.stop()
-                runners.remove(id)
-            }
-        }
-    }
+    // ---- project terminals --------------------------------------------------------------
 
-    private fun handleProjectChange(change: ProjectChange, projectId: String?) {
-        reconcile()
-        when (change) {
-            ProjectChange.REMOVED -> projectId?.let { closeProjectTerminal(it) }
-            // An import replaces every definition, so old project shells are stale.
-            ProjectChange.REFRESHED -> closeProjectTerminals()
-            else -> Unit
-        }
-        if ((change == ProjectChange.CREATED || change == ProjectChange.STARTED) &&
-            !_state.value.running && projects.state.value.any { it.enabled }
-        ) {
-            startAll()
-        }
-        if (_state.value.running) {
-            val target = projectId?.let { projects.find(it) }
-            when {
-                // A manifest import replaces every definition and stops running processes
-                // first, so bring the enabled ones back with their new config.
-                change == ProjectChange.REFRESHED ->
-                    projects.state.value
-                        .filter { it.enabled && it.hasProcess }
-                        .forEach { startService(it.serviceId) }
-                // A worker's command lives in its launcher script, which supervisor does
-                // not watch. Restart the program so the new command takes effect.
-                target != null && target.isWorker && target.enabled &&
-                    (change == ProjectChange.UPDATED || change == ProjectChange.RESTARTED) ->
-                    restartWorker(target)
-                change == ProjectChange.RESTARTED && target != null -> {
-                    stopService(target.serviceId)
-                    if (target.enabled && target.hasProcess) startService(target.serviceId)
-                }
-                target != null && target.enabled && target.hasProcess ->
-                    startService(target.serviceId)
-                change == ProjectChange.STARTED || change == ProjectChange.CREATED ->
-                    projects.state.value
-                        .filter { it.enabled && it.hasProcess }
-                        .forEach { startService(it.serviceId) }
-            }
-            if (projects.state.value.any { it.enabled && it.isWorker }) {
-                startService("supervisord")
-            }
-            reloadWebServer()
-            reloadSupervisor()
-        }
-    }
-
-    /** Restarts one supervisor program so it rereads its launcher script. */
-    private fun restartWorker(project: Project) {
-        if (runners["supervisord"]?.pid() == null) return
-        scope.launch {
-            delay(600)
-            proot.run(listOf("/usr/bin/supervisorctl", "restart", "avps-${project.slug}")) { line ->
-                if (line.isNotBlank()) logActivity("supervisor: ${line.take(140)}")
-            }
-        }
-    }
-
-    private var reloadJob: Job? = null
-
-    /** Ask the active web server to reread its vhost directory. */
-    private fun reloadWebServer() {
-        if (!_state.value.running) return
-        reloadJob?.cancel()
-        reloadJob = scope.launch {
-            if (settings.webServer == "caddy") {
-                if (runners["caddy"]?.pid() == null) return@launch
-                proot.run(
-                    listOf("/usr/local/bin/caddy", "reload", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"),
-                ) { line -> if (line.isNotBlank()) logActivity("caddy: ${line.take(140)}") }
-            } else {
-                if (runners["nginx"]?.pid() == null) return@launch
-                var failed: String? = null
-                val test = proot.run(listOf("/usr/sbin/nginx", "-t")) { line ->
-                    if (line.contains("emerg") || line.contains("error")) failed = line
-                }
-                if (test == 0) {
-                    proot.run(listOf("/usr/sbin/nginx", "-s", "reload")) { line ->
-                        if (line.isNotBlank()) logActivity("nginx: ${line.take(140)}")
-                    }
-                } else {
-                    logActivity("nginx config test failed: ${failed ?: "exit $test"}")
-                }
-            }
-        }
-    }
-
-    /** supervisord only rereads program blocks when told to. */
-    private fun reloadSupervisor() {
-        if (runners["supervisord"]?.pid() == null) return
-        scope.launch {
-            // Give a just-started supervisord a moment to create its control socket.
-            delay(1_500)
-            proot.run(listOf("/usr/bin/supervisorctl", "update")) { line ->
-                if (line.isNotBlank()) logActivity("supervisor: ${line.take(140)}")
-            }
-        }
-    }
-
-    private fun stackInstalled(): Boolean = File(paths.rootfs, "root/.avps-stack").exists()
-
-    private fun prepareRuntime() {
-        for (dir in listOf(
-            "run/php", "run/mysqld", "run/postgresql", "run/sshd", "var/log/nginx",
-            "var/log/postgresql", "var/www/html",
-            "var/lib/mysql", "root/app", "etc/nginx/conf.d", "etc/caddy/conf.d",
-            "root/.avps/workers", "root/.avps/logs", "root/.avps/logs/jobs", "root/.avps/jobs",
-            "etc/supervisor/conf.d", "etc/cron.d",
-        )) {
-            File(paths.rootfs, dir).mkdirs()
-        }
-        syncPhpSocket()
-        ensureCaddyImport()
-    }
-
-    private fun ensureCaddyImport() {
-        val caddyfile = File(paths.rootfs, "etc/caddy/Caddyfile")
-        if (!caddyfile.exists()) return
-        val text = caddyfile.readText()
-        if (!text.contains("import /etc/caddy/conf.d/*.caddy")) {
-            caddyfile.appendText("\nimport /etc/caddy/conf.d/*.caddy\n")
-        }
-    }
-
-    /**
-     * nginx points at /run/php/php-fpm.sock. PHP-FPM pools listen on versioned sockets,
-     * so keep the stable name linked to whichever PHP version is currently the default.
-     */
-    private fun syncPhpSocket() {
-        val version = runtimes.defaultVersion(RuntimeKind.PHP) ?: return
-        val link = File(paths.rootfs, "run/php/php-fpm.sock")
-        runCatching {
-            link.delete()
-            Os.symlink("/run/php/php$version-fpm.sock", link.path)
-        }
-    }
-
-    private fun buildDefs(): List<ServiceDef> {
-        if (!rootfs.installed) return emptyList()
-        val defs = mutableListOf<ServiceDef>()
-        val caddyInstalled = File(paths.rootfs, "usr/local/bin/caddy").exists()
-        if (settings.webServer == "caddy" && caddyInstalled) {
-            defs += ServiceDef(
-                "caddy", "Caddy", "Web server · port 8080", 8080,
-                listOf("/usr/local/bin/caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"),
-            )
-        } else if (File(paths.rootfs, "usr/sbin/nginx").exists()) {
-            defs += ServiceDef("nginx", "nginx", "Web server · port 8080", 8080, listOf("/usr/sbin/nginx", "-g", "daemon off;"))
-        }
-        val phpVersion = runtimes.defaultVersion(RuntimeKind.PHP)
-        val phpBin = phpVersion
-            ?.takeIf { File(paths.rootfs, "usr/sbin/php-fpm$it").exists() }
-            ?.let { "/usr/sbin/php-fpm$it" }
-            ?: phpFpm()
-        phpBin?.let { bin ->
-            val ver = phpVersion ?: "default"
-            // proot fakes uid 0; PHP-FPM only agrees to run as root with -R.
-            defs += ServiceDef(
-                "php", "PHP-FPM", "FastCGI · /run/php/php$ver-fpm.sock", null,
-                listOf(bin, "-F", "-R"),
-            )
-        }
-        if (File(paths.rootfs, "root/app/server.js").exists()) {
-            val node = when {
-                File(paths.rootfs, "usr/local/bin/node").exists() -> "/usr/local/bin/node"
-                else -> "/usr/bin/node"
-            }
-            defs += ServiceDef("node", "Node.js", "Demo app · port 3000", 3000, listOf(node, "/root/app/server.js"))
-        }
-        val projectList = projects.state.value
-        for (project in projectList.filter { it.enabled && it.hasProcess }) {
-            defs += ServiceDef(
-                id = project.serviceId,
-                label = project.name,
-                detail = "${project.runtime.label} · port ${project.port}",
-                port = project.port,
-                argv = projects.processArgv(project),
-                env = projects.processEnv(project),
+    fun projectTerminal(project: Project): TerminalSession = synchronized(projectTerminals) {
+        projectTerminals.getOrPut(project.id) {
+            TerminalSession(
+                chroot = chroot,
+                paths = paths,
+                title = "Project terminal · ${project.name}",
                 workdir = project.path,
+                login = false,
+                env = { projects.find(project.id)?.let { projects.processEnv(it) } ?: emptyMap() },
             )
         }
-        if (projectList.any { it.enabled && it.isWorker } && File(paths.rootfs, "usr/bin/supervisord").exists()) {
-            val workers = projectList.count { it.enabled && it.isWorker }
-            defs += ServiceDef(
-                "supervisord", "Supervisor", "Workers · $workers running", null,
-                listOf("/usr/bin/supervisord", "-n", "-c", "/etc/supervisor/supervisord.conf"),
-            )
-        }
-        if (File(paths.rootfs, "usr/sbin/mariadbd").exists()) {
-            defs += ServiceDef(
-                "mariadb", "MariaDB", "SQL · port 3306", 3306,
-                listOf(
-                    "/usr/sbin/mariadbd",
-                    "--user=root",
-                    "--datadir=/var/lib/mysql",
-                    "--socket=/run/mysqld/mysqld.sock",
-                    "--port=3306",
-                    "--bind-address=127.0.0.1",
-                    "--innodb-use-native-aio=0",
-                ),
-            )
-        }
-        val pgVersion = File(paths.rootfs, "usr/lib/postgresql")
-            .list()?.filter { it.toIntOrNull() != null }
-            ?.sortedBy { it.toInt() }
-            ?.lastOrNull()
-        if (pgVersion != null &&
-            File(paths.rootfs, "var/lib/postgresql/$pgVersion/main/PG_VERSION").exists()
-        ) {
-            // proot reports uid 0, and PostgreSQL refuses to run as root. setpriv drops to
-            // the postgres user; proot's --sysvipc extension supplies the shared memory and
-            // semaphores PostgreSQL expects on Android.
-            defs += ServiceDef(
-                "postgres", "PostgreSQL", "SQL · port 5432", 5432,
-                listOf(
-                    "/usr/bin/setpriv",
-                    "--reuid=postgres", "--regid=postgres", "--init-groups",
-                    "/usr/lib/postgresql/$pgVersion/bin/postgres",
-                    "-D", "/var/lib/postgresql/$pgVersion/main",
-                ),
-                workdir = "/var/lib/postgresql",
-            )
-        }
-        if (schedules.cronInstalled) {
-            val active = schedules.jobs.value.count { it.enabled }
-            if (active > 0) {
-                defs += ServiceDef(
-                    "cron", "Cron", "Scheduled jobs · $active active", null,
-                    listOf("/usr/sbin/cron", "-f"),
-                )
-            }
-        }
-        if (settings.sshEnabled && File(paths.rootfs, "usr/sbin/sshd").exists()) {
-            defs += ServiceDef(
-                "ssh", "OpenSSH", "Remote shell · port ${settings.sshPort}", settings.sshPort,
-                listOf(
-                    "/usr/sbin/sshd", "-D", "-p", settings.sshPort.toString(),
-                    "-o", "UsePAM=no",
-                    "-o", "PermitRootLogin=yes",
-                    // proot reports uid 0 but files keep the Android app uid, so sshd's
-                    // ownership check rejects a valid authorized_keys. Keys are still
-                    // protected by the app sandbox and the .ssh permissions.
-                    "-o", "StrictModes=no",
-                    "-o", "PasswordAuthentication=${if (settings.sshPasswordAuth) "yes" else "no"}",
-                ),
-            )
-        }
-        if (token().isNotBlank() && File(paths.exe("cloudflared")).exists()) {
-            defs += ServiceDef(
-                "tunnel", "Cloudflare Tunnel", "Connector · token", null,
-                listOf(paths.exe("cloudflared"), "tunnel", "--no-autoupdate", "run", "--token", token()),
-                direct = true,
-            )
-        }
-        return defs
     }
 
-    private fun phpFpm(): String? {
-        val sbin = File(paths.rootfs, "usr/sbin")
-        val name = sbin.list()?.firstOrNull { it.startsWith("php-fpm") } ?: return null
-        return "/usr/sbin/$name"
+    fun closeProjectTerminal(id: String) {
+        synchronized(projectTerminals) { projectTerminals.remove(id)?.close() }
     }
 
-    private fun runner(def: ServiceDef): Runner {
-        runners[def.id]?.let { it.def = def; return it }
-        return Runner(def).also { runners[def.id] = it }
+    private fun closeProjectTerminals() {
+        synchronized(projectTerminals) {
+            projectTerminals.values.forEach { it.close() }
+            projectTerminals.clear()
+        }
+    }
+
+    /** Roots for the CPU sampler: the app process plus every guest process we can see. */
+    private fun serverRootPids(): List<Int> = buildList {
+        add(android.os.Process.myPid())
+        lastProbe.chrootPid?.let { add(it) }
+        lastProbe.servicePids.values.forEach { add(it) }
     }
 
     private fun localIp(): String? = runCatching {
@@ -855,148 +1187,7 @@ class ServerController(private val ctx: Context) {
         }
     }
 
-    private inner class Runner(var def: ServiceDef) {
-        private var job: Job? = null
-        @Volatile private var process: Process? = null
-        @Volatile private var stopping = false
-        private var runId = 0
-        private val logs = ArrayDeque<String>()
-
-        fun start() {
-            if (job?.isActive == true) return
-            stopping = false
-            val myRun = ++runId
-            job = scope.launch {
-                var backoff = 1000L
-                var failures = 0
-                while (!stopping && isActive) {
-                    set(SvcStatus.STARTING, "starting")
-                    val startedAt = System.currentTimeMillis()
-                    try {
-                        val p = if (def.direct) {
-                            ProcessBuilder(def.argv).redirectErrorStream(true).start()
-                        } else {
-                            proot.start(def.argv, def.env, def.workdir)
-                        }
-                        if (stopping) {
-                            Proc.killTree(p)
-                            process = null
-                            break
-                        }
-                        process = p
-                        failures = 0
-                        backoff = 1000
-                        set(SvcStatus.RUNNING, null)
-                        p.inputStream.bufferedReader().useLines { lines ->
-                            lines.forEach { line ->
-                                append(line)
-                                if (def.id == "tunnel") inspectTunnel(line)
-                            }
-                        }
-                        val code = p.waitFor()
-                        process = null
-                        if (stopping) break
-                        if (System.currentTimeMillis() - startedAt > 15_000) {
-                            failures = 0
-                            backoff = 1000
-                        }
-                        failures++
-                        set(SvcStatus.ERROR, "exited ($code)")
-                        logActivity("${def.label} exited ($code)")
-                        if (failures >= MAX_FAILURES) {
-                            append("Gave up after $failures failed starts.")
-                            break
-                        }
-                    } catch (e: Exception) {
-                        process = null
-                        if (stopping) break
-                        failures++
-                        set(SvcStatus.ERROR, e.message ?: "failed to start")
-                        logActivity("${def.label} failed: ${e.message}")
-                        if (failures >= MAX_FAILURES) break
-                    }
-                    delay(backoff)
-                    backoff = (backoff * 2).coerceAtMost(30_000)
-                }
-                process = null
-                if (runId == myRun) set(SvcStatus.STOPPED, null)
-            }
-        }
-
-        fun pid(): Int? = process?.let { Proc.pidOf(it) }
-
-        fun stop() {
-            stopping = true
-            runId++
-            val p = process
-            process = null
-            job?.cancel()
-            job = null
-            if (p != null) {
-                // proot's --kill-on-exit does not always reach tracees when the tracer is
-                // SIGKILLed, so take the whole tree down explicitly.
-                val pid = Proc.pidOf(p)
-                val killed = Proc.killTree(p)
-                logActivity("Stopped ${def.id} (pid=$pid, killed=$killed)")
-            }
-            set(SvcStatus.STOPPED, null)
-        }
-
-        private fun set(status: SvcStatus, message: String?) {
-            _state.update { state ->
-                state.copy(
-                    services = state.services.map {
-                        if (it.id == def.id) it.copy(status = status, message = message, logs = logs.toList()) else it
-                    }
-                )
-            }
-        }
-
-        private fun append(line: String) {
-            val clean = line.trimEnd()
-            if (clean.isEmpty()) return
-            logs.addLast(clean.take(500))
-            while (logs.size > MAX_LOG_LINES) logs.removeFirst()
-            _state.update { state ->
-                state.copy(
-                    services = state.services.map {
-                        if (it.id == def.id) it.copy(logs = logs.toList()) else it
-                    }
-                )
-            }
-        }
-
-        private fun inspectTunnel(line: String) {
-            when {
-                line.contains("Registered tunnel connection") -> set(SvcStatus.RUNNING, "Connected")
-                line.contains("Connection terminated") || line.contains("failed to") ->
-                    set(SvcStatus.ERROR, line.take(160))
-            }
-        }
-    }
-
     companion object {
-        private const val MAX_LOG_LINES = 200
-        private const val MAX_FAILURES = 6
-
-        /**
-         * Command-line fragments that identify processes started inside the guest. They are
-         * only used when /proc/<pid>/status is unreadable, which happens for proot tracees.
-         */
-        private val GUEST_MARKERS = listOf(
-            "libproot.so",
-            "nginx",
-            "php-fpm",
-            "sshd",
-            "supervisord",
-            "mariadbd",
-            "mysqld",
-            "caddy",
-            "cloudflared",
-            "server.js",
-            "app.py",
-            "/root/projects/",
-            "/mnt/projects/",
-        )
+        private const val PROBE_INTERVAL = 5_000L
     }
 }

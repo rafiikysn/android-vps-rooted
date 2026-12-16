@@ -34,8 +34,8 @@ android {
         applicationId = "com.karuhundeveloper.androidvps"
         minSdk = 29
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.8.1"
+        versionCode = 20
+        versionName = "1.0.0"
     }
 
     if (hasReleaseSigning) {
@@ -70,8 +70,8 @@ android {
 
     packaging {
         jniLibs {
-            // proot and cloudflared are executables named lib*.so. They must be extracted
-            // to nativeLibraryDir, the only exec-allowed location for targetSdk >= 29.
+            // cloudflared is an executable named lib*.so. It must be extracted to
+            // nativeLibraryDir, the only exec-allowed location for targetSdk >= 29.
             useLegacyPackaging = true
             keepDebugSymbols += "**/*.so"
         }
@@ -97,7 +97,19 @@ val copyChangelog = tasks.register<Copy>("copyChangelog") {
     into(layout.buildDirectory.dir("generated/assets"))
 }
 
-tasks.named("preBuild").configure { dependsOn(copyChangelog) }
+// The shell scripts that get pushed into the Debian rootfs live at <repo>/scripts so they
+// can be read, linted and tested outside the APK. They are bundled as assets/scripts/*.sh.
+val copyVpsScripts = tasks.register<Copy>("copyVpsScripts") {
+    from(rootProject.file("scripts")) {
+        include("*.sh")
+    }
+    into(layout.buildDirectory.dir("generated/assets/scripts"))
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(copyChangelog)
+    dependsOn(copyVpsScripts)
+}
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.10.01")
@@ -119,6 +131,10 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
+    // Root shell: requestRoot/execAsRoot/isRoot. Restarts the app's root shell on demand
+    // and keeps a single su session alive instead of spawning one process per command.
+    implementation("com.github.topjohnwu.libsu:core:5.2.2")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

@@ -23,7 +23,7 @@ data class BackupResult(
  */
 class BackupManager(
     private val paths: Paths,
-    private val proot: Proot,
+    private val chroot: Chroot,
     private val projects: ProjectManager,
     private val rootfs: Rootfs,
 ) {
@@ -65,7 +65,7 @@ class BackupManager(
         """.trimIndent()
 
         val output = StringBuilder()
-        val code = proot.shell(script) { line ->
+        val code = chroot.shell(script) { line ->
             if (line.isNotBlank()) {
                 output.appendLine(line)
                 onLine(line)
@@ -105,7 +105,7 @@ class BackupManager(
             .getOrElse { return@withContext Result.failure(it) }
 
         val listing = StringBuilder()
-        val listCode = proot.shell("tar -tzf /mnt/shared/restore.tar.gz") { line ->
+        val listCode = chroot.shell("tar -tzf /mnt/shared/restore.tar.gz") { line ->
             listing.appendLine(line)
         }
         if (listCode != 0) {
@@ -148,7 +148,7 @@ class BackupManager(
         """.trimIndent()
 
         val output = StringBuilder()
-        val code = proot.shell(script) { line ->
+        val code = chroot.shell(script) { line ->
             if (line.isNotBlank()) {
                 output.appendLine(line)
                 onLine(line)
@@ -188,7 +188,7 @@ class BackupManager(
                 }
             }
             val moveOutput = StringBuilder()
-            val moveCode = proot.shell(move) { line -> if (line.isNotBlank()) moveOutput.appendLine(line) }
+            val moveCode = chroot.shell(move) { line -> if (line.isNotBlank()) moveOutput.appendLine(line) }
             if (moveCode != 0) {
                 val detail = moveOutput.toString().trim().takeLast(300)
                 return@withContext Result.failure(

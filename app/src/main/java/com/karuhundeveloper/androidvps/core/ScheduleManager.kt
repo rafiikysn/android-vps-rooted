@@ -35,7 +35,7 @@ data class ScheduledJob(
  */
 class ScheduleManager(
     private val paths: Paths,
-    private val proot: Proot,
+    private val chroot: Chroot,
     private val rootfs: Rootfs,
 ) {
     private val store = File(paths.files, "schedules.json")
@@ -129,7 +129,7 @@ class ScheduleManager(
         _busy.value = id
         val output = StringBuilder()
         val exit = runCatching {
-            proot.shell(
+            chroot.shell(
                 "cd ${quote(job.workdir)} && { echo; echo \"== manual run " +
                     "$(date -Is)\"; ${job.command}; } 2>&1",
             ) { line -> output.appendLine(line) }
@@ -225,7 +225,7 @@ class ScheduleManager(
         if (cronInstalled) return null
         val output = StringBuilder()
         val code = runCatching {
-            proot.shell(
+            chroot.shell(
                 "export DEBIAN_FRONTEND=noninteractive; " +
                     "apt-get update >/dev/null 2>&1; " +
                     "apt-get install -y --no-install-recommends cron",

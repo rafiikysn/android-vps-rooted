@@ -32,7 +32,7 @@ export JAVA_HOME=/path/to/jdk-21
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The APK is about 74 MB because it bundles proot, its loader, and cloudflared.
+The APK is about 74 MB because it bundles cloudflared.
 
 ## Release build
 
@@ -58,17 +58,14 @@ See `.github/workflows/release.yml`.
 
 ## Native binaries
 
-The following files must exist:
+The following file must exist:
 
 ```
-app/src/main/jniLibs/arm64-v8a/libproot.so
-app/src/main/jniLibs/arm64-v8a/libproot-loader.so
 app/src/main/jniLibs/arm64-v8a/libcloudflared.so
 ```
 
-They come from [Homedroid](https://github.com/sudiptacmd/homedroid) and
-[cloudflared](https://github.com/cloudflare/cloudflared). They are real executables named
-`lib*.so` so Android extracts them to `nativeLibraryDir`.
+It comes from [cloudflared](https://github.com/cloudflare/cloudflared). It is a real executable
+named `lib*.so` so Android extracts it to `nativeLibraryDir`.
 
 ## CI
 
@@ -134,7 +131,7 @@ Changing the signing key forces every installed user to uninstall the old app fi
 app/src/main/java/com/karuhundeveloper/androidvps/
 ├── core/
 │   ├── Paths.kt              storage layout
-│   ├── Proot.kt              proot command builder
+│   ├── Chroot.kt             chroot command builder
 │   ├── Rootfs.kt             download and unpack Debian
 │   ├── Tar.kt                safe tar extractor
 │   ├── Proc.kt               process-tree helpers

@@ -27,15 +27,25 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
-/** Keeps the proot processes and the tunnel alive while the screen is off. */
+/**
+ * Keeps the chroot supervisor and the tunnel alive while the screen is off.
+ *
+ * All of the real work happens in [ServerController.startAll]: root check, rootfs config,
+ * `unshare -m` + mounts, then `/etc/vps/start-all.sh`. Starting this service therefore means
+ * "make sure the tree is up", and it is safe to call when the tree was already started by
+ * `/data/adb/service.d` — the pid lock makes the second attempt a no-op.
+ */
 class ServerService : Service() {
 
     companion object {
         private const val CHANNEL = "server"
         private const val NOTIFICATION_ID = 42
+        const val ACTION_START = "com.karuhundeveloper.androidvps.START"
+        const val ACTION_STOP = "com.karuhundeveloper.androidvps.STOP"
 
         fun start(ctx: Context) {
-            ContextCompat.startForegroundService(ctx, Intent(ctx, ServerService::class.java))
+            val intent = Intent(ctx, ServerService::class.java).setAction(ACTION_START)
+            ContextCompat.startForegroundService(ctx, intent)
         }
 
         fun stop(ctx: Context) {
@@ -76,7 +86,15 @@ class ServerService : Service() {
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> scope.launch { controller.stopAll() }
+            // The tree may already be running (started by service.d at boot): startAll()
+            // checks the pid lock and returns without touching the running supervisor.
+            else -> scope.launch { controller.startAll() }
+        }
+        return START_STICKY
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
