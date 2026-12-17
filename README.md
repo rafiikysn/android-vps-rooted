@@ -116,13 +116,19 @@ Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and the [modif
 
 
 
-| Home | Services |
-| --- | --- |
-| <img src="docs/screenshots/home.jpg" width="320" alt="Home screen showing server status, system metrics, and stack installer"> | <img src="docs/screenshots/proces.jpg" width="320" alt="Services tab showing supervised processes like Hermes AI and 9Router"> |
+| **Home** | **Services** |
+| :---: | :---: |
+| <img src="docs/screenshots/home.jpg" width="180" alt="Home screen showing server status, system metrics, and stack installer"> | <img src="docs/screenshots/proces.jpg" width="180" alt="Services tab showing supervised processes like Hermes AI and 9Router"> |
+
 | **Runtimes** | **Terminal** |
-| <img src="docs/screenshots/runtime.jpg" width="320" alt="Runtimes tab for managing Go, Python, Hermes AI, and 9Router installations"> | <img src="docs/screenshots/terminal.jpg" width="320" alt="Built-in Debian bash terminal displaying system info via neofetch"> |
+| :---: | :---: |
+| <img src="docs/screenshots/runtime.jpg" width="180" alt="Runtimes tab for managing Go, Python, Hermes AI, and 9Router installations"> | <img src="docs/screenshots/terminal.jpg" width="180" alt="Built-in Debian bash terminal displaying system info via neofetch"> |
+
 | **Settings** | |
-| <img src="docs/screenshots/setting.jpg" width="320" alt="Settings screen for root access, chroot filesystem path, and device optimizations"> | Screenshots are from a rooted Redmi 10C running LineageOS (Android 17). |
+| :---: | :---: |
+| <img src="docs/screenshots/setting.jpg" width="180" alt="Settings screen for root access, chroot filesystem path, and device optimizations"> | |
+
+> Screenshots are from a rooted Redmi 10C running LineageOS (Android 17).
 
 
 
